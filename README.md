@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Release-v3.0.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.0.0" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.0.1"><img src="https://img.shields.io/badge/Release-v3.0.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.0.1" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -73,7 +73,7 @@ New outbound messages are supported across **all** mail clients. When **Enable E
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.0.0`).
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.0.1`).
 
 1. **Generate required secrets and create `.env`:**
    ```bash

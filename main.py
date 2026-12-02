@@ -319,7 +319,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
     application = FastAPI(
         title="OpenSigWeave API",
-        version="3.0.0",
+        version="3.0.1",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -420,7 +420,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "database": "ok",
             "authentik_configured": settings.authentik_api_configured,
             "cache_entries": ak_client.cache_size,
-            "version": "3.0.0",
+            "version": "3.0.1",
         }
 
     # --- OIDC Auth Routes ---
