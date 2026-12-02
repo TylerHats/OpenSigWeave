@@ -3,13 +3,15 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% if app_name %}{{ app_name }} Admin{% else %}Signature Admin{% endif %}</title>
-    {% if has_favicon %} <link rel="icon" href="/branding/favicon.ico" type="image/x-icon"> {% endif %}
-    
+    <title>{% if app_name %}{{ app_name }}{% else %}OpenSigWeave{% endif %}</title>
+    {% if has_favicon %}<link rel="icon" href="/branding/favicon.ico" type="image/x-icon">{% endif %}
+
     <link href="/static/css/tailwind.css" rel="stylesheet">
-    <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
-    <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <link href="/static/vendor/quill.snow.css" rel="stylesheet">
+    <script src="/static/vendor/quill.js"></script>
+    <script id="osw-bootstrap" type="application/json">{{ bootstrap_data | tojson }}</script>
+    <script defer src="/static/js/app.js"></script>
+    <script defer src="/static/vendor/alpine.min.js"></script>
 
     <style>
         .ql-toolbar { background-color: #374151; border-color: #4b5563 !important; border-top-left-radius: 0.5rem; border-top-right-radius: 0.5rem; color: #d1d5db; }
@@ -18,8 +20,8 @@
         .ql-toolbar .ql-picker { color: #d1d5db; }
         .ql-container { border-color: #4b5563 !important; border-top-left-radius: 0 !important; border-top-right-radius: 0 !important; border-bottom-left-radius: 0.5rem !important; border-bottom-right-radius: 0.5rem !important; font-family: inherit; font-size: 1rem; background-color: #ffffff; color: #000000; overflow: hidden !important; }
         .ql-editor { overflow-y: auto; height: 100%; padding: 1rem 1.5rem 2.5rem 1.5rem !important; }
-        .ql-snow.ql-toolbar button:hover .ql-stroke, .ql-snow .ql-toolbar button:focus .ql-stroke, .ql-snow.ql-toolbar button.ql-active .ql-stroke, .ql-snow .ql-toolbar button.ql-active .ql-stroke, .ql-snow.ql-toolbar .ql-picker-label:hover .ql-stroke, .ql-snow .ql-toolbar .ql-picker-label:hover .ql-stroke, .ql-snow.ql-toolbar .ql-picker-label.ql-active .ql-stroke, .ql-snow .ql-toolbar .ql-picker-label.ql-active .ql-stroke, .ql-snow.ql-toolbar .ql-picker-item:hover .ql-stroke, .ql-snow .ql-toolbar .ql-picker-item:hover .ql-stroke, .ql-snow.ql-toolbar .ql-picker-item.ql-selected .ql-stroke, .ql-snow .ql-toolbar .ql-picker-item.ql-selected .ql-stroke { stroke: #60a5fa; }
-        
+        .ql-snow.ql-toolbar button:hover .ql-stroke, .ql-snow .ql-toolbar button:focus .ql-stroke, .ql-snow.ql-toolbar button.ql-active .ql-stroke, .ql-snow.ql-toolbar .ql-picker-label:hover .ql-stroke, .ql-snow.ql-toolbar .ql-picker-label.ql-active .ql-stroke, .ql-snow.ql-toolbar .ql-picker-item:hover .ql-stroke, .ql-snow.ql-toolbar .ql-picker-item.ql-selected .ql-stroke { stroke: #60a5fa; }
+
         @keyframes slideUpFade {
             0% { transform: translateY(100%); opacity: 0; }
             10% { transform: translateY(0); opacity: 1; }
@@ -29,150 +31,370 @@
         .animate-toast { animation: slideUpFade 3s forwards ease-in-out; }
     </style>
 </head>
-<body class="bg-gray-900 text-gray-100 font-sans antialiased" x-data="{ tab: 'personal' }">
+<body class="bg-gray-900 text-gray-100 font-sans antialiased" x-data="appShell()">
 
-    <div x-data="{ toasts: [] }" @notify.window="toasts.push({id: Date.now(), msg: $event.detail.msg, type: $event.detail.type || 'success'}); setTimeout(() => { toasts.shift() }, 2900)" class="fixed bottom-5 right-5 z-[100] flex flex-col gap-2 pointer-events-none">
+    <!-- Toast Notifications -->
+    <div x-data="{ toasts: [] }" @notify.window="toasts.push({id: Date.now() + Math.random(), msg: $event.detail.msg, type: $event.detail.type || 'success'}); setTimeout(() => { toasts.shift() }, 2900)" class="fixed bottom-5 right-5 z-[100] flex flex-col gap-2 pointer-events-none">
         <template x-for="toast in toasts" :key="toast.id">
             <div class="animate-toast px-4 py-3 rounded shadow-lg text-white font-medium text-sm pointer-events-auto flex items-center gap-2" :class="toast.type === 'error' ? 'bg-red-600' : 'bg-green-600'"><span x-text="toast.msg"></span></div>
         </template>
     </div>
 
-    <script>const userData = { first_name: "{{ first_name }}", last_name: "{{ last_name }}", email: "{{ user.email }}", title: "{{ title }}", phone: "{{ phone }}" };</script>
-
-    <nav class="bg-gray-800 border-b border-gray-700 px-6 py-4 flex items-center justify-between">
+    <!-- Top Navigation -->
+    <nav class="bg-gray-800 border-b border-gray-700 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-center space-x-4">
             {% if has_logo %}<img src="/branding/logo.png" alt="Company Logo" class="h-8 w-auto max-w-[250px] object-contain">{% endif %}
             {% if app_name %}<div class="text-xl font-bold tracking-wider" style="color: {{ app_color }};">{{ app_name }}</div>{% endif %}
         </div>
-        <div class="flex items-center space-x-6">
+        <div class="flex items-center space-x-4 sm:space-x-6">
             <div class="flex space-x-2 bg-gray-900 rounded-lg p-1">
-                <button @click="tab = 'personal'" :class="tab === 'personal' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition">My Signature</button>
-                {% if is_admin %}<button @click="tab = 'admin'" :class="tab === 'admin' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-2">Admin</button>{% endif %}
+                <button @click="switchTab('personal')" :class="tab === 'personal' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition">My Signature</button>
+                {% if is_admin %}
+                <button @click="switchTab('admin')" :class="tab === 'admin' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-2">Admin</button>
+                {% endif %}
             </div>
             <div class="h-6 w-px bg-gray-600"></div>
-            <div class="text-sm"><span class="text-gray-400 block">{{ user.email }}</span><a href="/logout" class="text-blue-400 hover:text-blue-300 text-xs">Sign Out</a></div>
+            <div class="text-sm text-right">
+                <span class="text-gray-300 block">{{ user.email }}</span>
+                <form method="post" action="/logout" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="text-blue-400 hover:text-blue-300 text-xs cursor-pointer">Sign Out</button>
+                </form>
+            </div>
         </div>
     </nav>
 
-    <div class="max-w-7xl mx-auto p-6 mt-4">
+    <div class="max-w-7xl mx-auto p-6 mt-2">
 
+        <!-- PERSONAL TAB -->
         <div x-show="tab === 'personal'" style="display: none;" class="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div class="space-y-6">
+                <!-- Profile Data Card -->
                 <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
-                    <h2 class="text-lg font-semibold text-white mb-4">Your Profile Data</h2>
-                    <div class="space-y-3 text-sm text-gray-300 mb-6">
-                        <p><span class="font-medium text-gray-400 w-16 inline-block">Name:</span> {{ user.name }}</p><p><span class="font-medium text-gray-400 w-16 inline-block">Email:</span> {{ user.email }}</p><p><span class="font-medium text-gray-400 w-16 inline-block">Title:</span> {{ title }}</p><p><span class="font-medium text-gray-400 w-16 inline-block">Phone:</span> {{ phone }}</p>
+                    <div class="flex items-center justify-between mb-4">
+                        <h2 class="text-lg font-semibold text-white">Your Profile Data</h2>
+                        <button @click="refreshProfile()" :disabled="refreshingProfile" class="text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-blue-300 px-2.5 py-1 rounded border border-gray-600 transition">
+                            <span x-text="refreshingProfile ? 'Refreshing...' : 'Refresh Profile'"></span>
+                        </button>
                     </div>
-                    <a href="{{ authentik_settings_url }}" target="_blank" class="w-full block text-center bg-gray-700 hover:bg-gray-600 text-white py-2 rounded transition text-sm border border-gray-600">Edit Profile in Authentik ↗</a>
+                    <div class="space-y-2.5 text-sm text-gray-300 mb-6">
+                        <p><span class="font-medium text-gray-400 w-24 inline-block">Name:</span> <span x-text="(profile.first_name + ' ' + profile.last_name).trim() || 'Not Set'"></span></p>
+                        <p><span class="font-medium text-gray-400 w-24 inline-block">Email:</span> <span x-text="profile.email"></span></p>
+                        <p><span class="font-medium text-gray-400 w-24 inline-block">Title:</span> <span x-text="profile.title || 'Not Set'"></span></p>
+                        <p><span class="font-medium text-gray-400 w-24 inline-block">Phone:</span> <span x-text="profile.phone || 'Not Set'"></span></p>
+                        <template x-for="attr in customAttrs" :key="attr.key">
+                            <p><span class="font-medium text-gray-400 w-24 inline-block" x-text="attr.label + ':'"></span> <span x-text="attr.value || 'Not Set'"></span></p>
+                        </template>
+                    </div>
+                    <a href="{{ authentik_settings_url }}" target="_blank" rel="noopener noreferrer" class="w-full block text-center bg-gray-700 hover:bg-gray-600 text-white py-2 rounded transition text-sm border border-gray-600">Edit Profile in Authentik ↗</a>
                 </div>
+
+                <!-- Available Variables Card -->
                 <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
-                    <h2 class="text-lg font-semibold text-white mb-4">Available Variables</h2>
-                    <ul class="space-y-2 text-sm font-mono text-blue-300 bg-gray-900 p-3 rounded border border-gray-700">
-                        <li>{{ '{{' }} first_name {{ '}}' }}</li><li>{{ '{{' }} last_name {{ '}}' }}</li><li>{{ '{{' }} title {{ '}}' }}</li><li>{{ '{{' }} phone {{ '}}' }}</li><li>{{ '{{' }} email {{ '}}' }}</li><li>{{ '{{' }} domain_name {{ '}}' }}</li>
+                    <div class="flex items-center justify-between mb-3">
+                        <h2 class="text-lg font-semibold text-white">Available Variables</h2>
+                        <button @click="$dispatch('open-guide')" class="text-xs bg-blue-900/50 hover:bg-blue-800/60 text-blue-300 border border-blue-700 px-2.5 py-1 rounded-full transition flex items-center gap-1">
+                            <span>?</span><span>Editor Guide</span>
+                        </button>
+                    </div>
+                    <p class="text-xs text-gray-400 mb-3">Click any variable to copy its placeholder.</p>
+                    <ul class="space-y-1.5 text-sm font-mono text-blue-300 bg-gray-900 p-3 rounded border border-gray-700">
+                        <template x-for="token in availableVariableTokens" :key="token.key">
+                            <li @click="copyVariable(token.key)" class="cursor-pointer hover:bg-gray-800 px-2 py-1 rounded flex items-center justify-between transition">
+                                <span x-text="formatVarToken(token.key)"></span>
+                                <span class="text-[11px] font-sans text-gray-500" x-text="token.label"></span>
+                            </li>
+                        </template>
                     </ul>
                 </div>
             </div>
 
+            <!-- Personal Editor + Default Read-only Domain Preview -->
             <div class="lg:col-span-2 space-y-6">
                 <div class="relative bg-gray-800 rounded-lg shadow border border-gray-700 flex flex-col overflow-hidden">
                     {% if not can_edit %}
                     <div class="absolute inset-0 z-10 bg-gray-900/80 backdrop-blur-sm flex flex-col items-center justify-center p-8 text-center rounded-lg">
                         <svg class="w-12 h-12 text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
-                        <h3 class="text-xl font-bold text-white mb-2">Editing Disabled</h3><p class="text-gray-300 max-w-md">{{ lock_reason }}</p>
+                        <h3 class="text-xl font-bold text-white mb-2">Editing Disabled</h3>
+                        <p class="text-gray-300 max-w-md">{{ lock_reason }}</p>
                     </div>
                     {% endif %}
 
-                    <div class="p-4 border-b border-gray-700 flex justify-between items-center bg-gray-800">
+                    <div class="p-4 border-b border-gray-700 flex flex-wrap gap-2 justify-between items-center bg-gray-800">
                         <h2 class="text-lg font-semibold text-white">Custom Override Signature</h2>
                         <div class="flex gap-2">
-                            <button @click="$dispatch('open-confirm', { action: 'clear-user' })" class="bg-red-600 hover:bg-red-500 text-white px-4 py-1.5 rounded text-sm transition shadow" {% if not can_edit %}disabled{% endif %}>Clear Override</button>
-                            <button onclick="saveUserSignature()" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded text-sm transition shadow" {% if not can_edit %}disabled{% endif %}>Save Override</button>
+                            <button type="button" @click="$dispatch('open-confirm', { action: 'clear-user' })" class="bg-red-600 hover:bg-red-500 text-white px-4 py-1.5 rounded text-sm transition shadow" {% if not can_edit %}disabled{% endif %}>Clear Override</button>
+                            <button type="button" @click="saveUserSignature()" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded text-sm transition shadow" {% if not can_edit %}disabled{% endif %}>Save Override</button>
                         </div>
                     </div>
-                    
+
                     <div class="relative bg-gray-900 p-4">
                         <div id="user-quill-lock" class="hidden absolute inset-4 z-20 bg-gray-900/95 backdrop-blur flex flex-col items-center justify-center text-center rounded shadow-lg border border-gray-700">
                             <svg class="w-10 h-10 text-yellow-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
                             <h3 class="text-lg font-bold text-white">Advanced Layout Detected</h3>
-                            <p class="text-sm text-gray-300 mt-1 max-w-sm">This signature contains tables or advanced HTML. Visual editing is locked to prevent data loss.</p>
-                            <p class="text-xs text-gray-500 mt-4">Use the Advanced HTML editor below to make changes.</p>
+                            <p class="text-sm text-gray-300 mt-1 max-w-sm">This signature contains tables or advanced HTML. Visual editing is locked to prevent layout loss.</p>
+                            <p class="text-xs text-gray-400 mt-3">Use the Advanced HTML editor below to make changes.</p>
                         </div>
                         <div id="quill-editor" class="h-[300px]"></div>
                     </div>
-                    
+
                     <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700">
-                        <div class="flex justify-between items-center px-4 py-3">
-                            <button @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors"><svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>Advanced: Edit Raw HTML</button>
-                            <div class="flex gap-2">
-                                <button @click="$dispatch('open-sanitizer', 'personal')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-4 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-2">
+                        <div class="flex flex-wrap gap-2 justify-between items-center px-4 py-3">
+                            <button @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
+                                <svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                Advanced: Edit Raw HTML
+                            </button>
+                            <div class="flex flex-wrap gap-2">
+                                <button @click="$dispatch('open-image-picker', 'personal')" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                <button @click="$dispatch('open-sanitizer', 'personal')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-1.5">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>Import HTML
                                 </button>
-                                <button @click="$dispatch('open-preview', { html: document.getElementById('raw-html-editor').value })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-4 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-2">Preview Signature</button>
+                                <button @click="$dispatch('open-preview', { mode: 'personal', html: document.getElementById('raw-html-editor').value })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Preview Signature</button>
                             </div>
                         </div>
-                        <div x-show="showHtml" style="display: none;" class="px-4 pb-4"><textarea id="raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea></div>
+                        <div x-show="showHtml" style="display: none;" class="px-4 pb-4">
+                            <textarea id="raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea>
+                        </div>
                     </div>
                 </div>
-                
+
+                <!-- Read-Only Sandboxed Default Domain Template Preview -->
                 <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
-                    <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider mb-3">Default Domain Template (Read-Only)</h2>
-                    <div class="bg-white border border-gray-700 rounded p-4 min-h-[100px] text-sm text-black">{{ domain_template | safe }}</div>
+                    <div class="flex items-center justify-between mb-3">
+                        <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">Default Domain Template (Read-Only)</h2>
+                        {% if domain_includes_footer %}
+                        <span class="text-xs text-gray-400 italic">Includes domain-wide footer (managed by your administrator)</span>
+                        {% endif %}
+                    </div>
+                    <iframe sandbox="" :srcdoc="defaultPreviewSrcdoc" class="w-full min-h-[160px] bg-white border border-gray-700 rounded" title="Default Domain Template Preview"></iframe>
                 </div>
             </div>
         </div>
 
+        <!-- ADMIN TAB -->
         {% if is_admin %}
-        <div x-show="tab === 'admin'" style="display: none;" x-data="domainManager()" x-init="fetchDomains()" @domain-updated.window="fetchDomains()">
-            <div class="flex justify-between items-center mb-6">
-                <h1 class="text-2xl font-semibold">Managed Domains</h1>
-                <button @click="$dispatch('open-add-domain')" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded shadow transition text-sm">+ Add Domain</button>
+        <div x-show="tab === 'admin'" style="display: none;" class="space-y-6">
+            <!-- Admin Sub-navigation -->
+            <div class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-800 pb-3">
+                <div class="flex flex-wrap gap-2">
+                    <button @click="adminSubTab = 'domains'; $dispatch('admin-load-domains')" :class="adminSubTab === 'domains' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Managed Domains</button>
+                    <button @click="adminSubTab = 'dry-run'" :class="adminSubTab === 'dry-run' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Test Lookup (Dry Run)</button>
+                    <button @click="adminSubTab = 'assets'; $dispatch('admin-load-assets')" :class="adminSubTab === 'assets' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Image Assets</button>
+                    <button @click="adminSubTab = 'audit'; $dispatch('admin-load-audit')" :class="adminSubTab === 'audit' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Audit Log</button>
+                </div>
+                <button @click="$dispatch('open-guide')" class="text-xs bg-gray-800 hover:bg-gray-700 text-blue-300 border border-gray-700 px-3 py-1.5 rounded-lg transition">? Editor &amp; Template Guide</button>
             </div>
-            <div class="bg-gray-800 rounded-lg shadow overflow-hidden border border-gray-700">
-                <table class="w-full text-left border-collapse">
-                    <thead><tr class="bg-gray-900 text-gray-400 text-sm uppercase tracking-wider border-b border-gray-700"><th class="px-6 py-4 font-medium">Domain Name</th><th class="px-6 py-4 font-medium">Status</th><th class="px-6 py-4 font-medium text-right">Actions</th></tr></thead>
-                    <tbody class="divide-y divide-gray-700">
-                        <template x-for="domain in domains" :key="domain.id">
-                            <tr class="hover:bg-gray-750 transition duration-150">
-                                <td class="px-6 py-4 font-medium text-white" x-text="domain.domain_name"></td>
-                                <td class="px-6 py-4"><span class="px-2 py-1 text-xs font-semibold rounded-full cursor-pointer" @click="$dispatch('open-confirm', {domain: domain, action: 'toggle'})" :class="domain.is_active ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300'" x-text="domain.is_active ? 'Active' : 'Disabled'"></span></td>
-                                <td class="px-6 py-4 text-right space-x-3">
-                                    <button @click="$dispatch('open-domain-settings', domain)" class="text-blue-400 hover:text-blue-300 text-sm font-medium">Settings & Users</button>
-                                    <button @click="$dispatch('open-confirm', {domain: domain, action: 'delete'})" class="text-red-400 hover:text-red-300 text-sm font-medium">Delete</button>
-                                </td>
+
+            <!-- Managed Domains Sub-panel -->
+            <div x-show="adminSubTab === 'domains'" x-data="domainManager()" @admin-load-domains.window="fetchDomains()" @domain-updated.window="fetchDomains()">
+                <div class="flex justify-between items-center mb-4">
+                    <h1 class="text-2xl font-semibold">Managed Domains</h1>
+                    <button @click="$dispatch('open-add-domain')" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded shadow transition text-sm">+ Add Domain</button>
+                </div>
+                <div class="bg-gray-800 rounded-lg shadow overflow-hidden border border-gray-700">
+                    <table class="w-full text-left border-collapse">
+                        <thead>
+                            <tr class="bg-gray-900 text-gray-400 text-sm uppercase tracking-wider border-b border-gray-700">
+                                <th class="px-6 py-4 font-medium">Domain Name</th>
+                                <th class="px-6 py-4 font-medium">Status</th>
+                                <th class="px-6 py-4 font-medium">Footer</th>
+                                <th class="px-6 py-4 font-medium text-right">Actions</th>
                             </tr>
-                        </template>
-                        <tr x-show="domains.length === 0"><td colspan="3" class="px-6 py-8 text-center text-gray-500">No domains configured yet.</td></tr>
-                    </tbody>
-                </table>
+                        </thead>
+                        <tbody class="divide-y divide-gray-700">
+                            <template x-for="domain in domains" :key="domain.id">
+                                <tr class="hover:bg-gray-700/40 transition duration-150">
+                                    <td class="px-6 py-4 font-medium text-white" x-text="domain.domain_name"></td>
+                                    <td class="px-6 py-4">
+                                        <span class="px-2.5 py-1 text-xs font-semibold rounded-full cursor-pointer" @click="$dispatch('open-confirm', {domain: domain, action: 'toggle'})" :class="domain.is_active ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300'" x-text="domain.is_active ? 'Active' : 'Disabled'"></span>
+                                    </td>
+                                    <td class="px-6 py-4 text-xs">
+                                        <span class="px-2 py-0.5 rounded border" :class="domain.footer_enabled ? 'bg-indigo-900/50 text-indigo-300 border-indigo-700' : 'bg-gray-900 text-gray-500 border-gray-700'" x-text="domain.footer_enabled ? 'Enabled' : 'Off'"></span>
+                                    </td>
+                                    <td class="px-6 py-4 text-right space-x-3">
+                                        <button @click="$dispatch('open-domain-settings', domain)" class="text-blue-400 hover:text-blue-300 text-sm font-medium">Settings &amp; Users</button>
+                                        <button @click="$dispatch('open-confirm', {domain: domain, action: 'delete'})" class="text-red-400 hover:text-red-300 text-sm font-medium">Delete</button>
+                                    </td>
+                                </tr>
+                            </template>
+                            <tr x-show="domains.length === 0"><td colspan="4" class="px-6 py-8 text-center text-gray-500">No domains configured yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Dry Run Lookup Sub-panel -->
+            <div x-show="adminSubTab === 'dry-run'" style="display: none;" x-data="dryRunPanel()" class="space-y-6">
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
+                    <h2 class="text-xl font-semibold text-white">Test Signature Lookup (Dry Run)</h2>
+                    <p class="text-sm text-gray-400">Simulate exact Rspamd signature compilation for any user without sending a test email.</p>
+                    <div class="flex flex-wrap gap-3 items-center">
+                        <input type="email" x-model="email" @keydown.enter="run()" placeholder="user@yourdomain.com" class="flex-1 min-w-[260px] bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                        <label class="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
+                            <input type="checkbox" x-model="isReply" class="rounded bg-gray-900 border-gray-700">
+                            <span>Simulate Reply</span>
+                        </label>
+                        <label class="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
+                            <input type="checkbox" x-model="bypassCache" class="rounded bg-gray-900 border-gray-700">
+                            <span>Bypass Authentik Cache</span>
+                        </label>
+                        <button @click="run()" :disabled="loading" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-medium transition">
+                            <span x-text="loading ? 'Running...' : 'Run Lookup'"></span>
+                        </button>
+                    </div>
+                </div>
+
+                <template x-if="result">
+                    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                        <div class="bg-gray-800 rounded-lg p-5 border border-gray-700 space-y-4">
+                            <h3 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">Diagnostics</h3>
+                            <div class="flex flex-wrap gap-2">
+                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold" :class="result.would_inject ? 'bg-green-900 text-green-300' : 'bg-yellow-900 text-yellow-300'" x-text="result.would_inject ? 'Would Inject' : 'Skipped'"></span>
+                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-900/60 text-blue-300" x-text="'Source: ' + result.effective_source"></span>
+                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-700 text-gray-200" x-text="'Authentik: ' + result.authentik_status"></span>
+                            </div>
+                            <div class="text-xs text-gray-300 space-y-1 bg-gray-900 p-3 rounded border border-gray-700">
+                                <div><span class="text-gray-500">Domain Active:</span> <span x-text="result.policy.is_active"></span></div>
+                                <div><span class="text-gray-500">Allow Overrides:</span> <span x-text="result.policy.allow_overrides"></span></div>
+                                <div><span class="text-gray-500">Inject On Replies:</span> <span x-text="result.policy.inject_on_replies"></span></div>
+                                <div><span class="text-gray-500">Footer Enabled:</span> <span x-text="result.policy.footer_enabled"></span></div>
+                                <div><span class="text-gray-500">User Kill-Switch:</span> <span x-text="result.policy.user_is_disabled"></span></div>
+                            </div>
+                            <div>
+                                <h4 class="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Resolved Variables</h4>
+                                <div class="bg-gray-900 p-3 rounded border border-gray-700 text-xs space-y-1.5 font-mono">
+                                    <template x-for="[k, v] in Object.entries(result.resolved_variables || {})" :key="k">
+                                        <div class="flex justify-between gap-2">
+                                            <span class="text-blue-300" x-text="k"></span>
+                                            <span class="text-gray-200 truncate" x-text="v || '(empty)'"></span>
+                                        </div>
+                                    </template>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="lg:col-span-2 bg-gray-800 rounded-lg p-5 border border-gray-700 space-y-4">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <h3 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">Compiled Output Preview</h3>
+                                <div class="flex flex-wrap gap-2 text-xs">
+                                    <button @click="viewMode = 'html'" :class="viewMode === 'html' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">HTML</button>
+                                    <button @click="viewMode = 'text'" :class="viewMode === 'text' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">Plain Text</button>
+                                    <button x-show="viewMode === 'html'" @click="darkBg = !darkBg" class="px-3 py-1 rounded bg-gray-900 text-gray-300 border border-gray-700" x-text="darkBg ? 'Light Bg' : 'Dark Bg'"></button>
+                                    <button x-show="viewMode === 'html'" @click="mobileWidth = !mobileWidth" class="px-3 py-1 rounded bg-gray-900 text-gray-300 border border-gray-700" x-text="mobileWidth ? 'Desktop Width' : 'Mobile (360px)'"></button>
+                                </div>
+                            </div>
+                            <div x-show="result.includes_footer" class="text-xs text-gray-400 italic" x-text="result.footer_only ? 'Note: Domain-wide footer shown standalone (no main signature set).' : 'Note: Footer below is a domain-wide setting.'"></div>
+                            <div x-show="viewMode === 'html'" class="flex justify-center bg-gray-900 p-4 rounded border border-gray-700">
+                                <iframe sandbox="" :srcdoc="previewSrcdoc" :style="mobileWidth ? 'width: 360px' : 'width: 100%'" class="min-h-[260px] rounded border border-gray-600 transition-all"></iframe>
+                            </div>
+                            <pre x-show="viewMode === 'text'" class="bg-gray-950 text-green-400 font-mono text-xs p-4 rounded border border-gray-700 whitespace-pre-wrap min-h-[200px]" x-text="result.text || '(empty)'"></pre>
+                        </div>
+                    </div>
+                </template>
+            </div>
+
+            <!-- Hosted Image Assets Sub-panel -->
+            <div x-show="adminSubTab === 'assets'" style="display: none;" x-data="assetsPanel()" @admin-load-assets.window="fetchAssets()" @assets-updated.window="fetchAssets()" class="space-y-6">
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                        <h2 class="text-xl font-semibold text-white">Hosted Image Assets</h2>
+                        <p class="text-sm text-gray-400">Upload PNG, JPEG, GIF, or WebP logos (max 2 MB) to host clean HTTPS URLs instead of base64 data URIs.</p>
+                    </div>
+                    <div class="flex items-center gap-3">
+                        <input type="file" x-ref="assetFileInput" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" @change="upload($event)" class="hidden">
+                        <button @click="$refs.assetFileInput.click()" :disabled="uploading" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+                            <span x-text="uploading ? 'Uploading...' : '+ Upload Image'"></span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <template x-for="asset in assets" :key="asset.id">
+                        <div class="bg-gray-800 rounded-lg border border-gray-700 overflow-hidden flex flex-col">
+                            <div class="h-36 bg-white flex items-center justify-center p-4 border-b border-gray-700">
+                                <img :src="asset.url" :alt="asset.original_name" class="max-h-full max-w-full object-contain">
+                            </div>
+                            <div class="p-4 flex-1 flex flex-col justify-between gap-3">
+                                <div>
+                                    <p class="text-sm font-medium text-white truncate" x-text="asset.original_name"></p>
+                                    <p class="text-xs text-gray-400" x-text="Math.round(asset.size_bytes / 1024) + ' KB • ' + asset.content_type"></p>
+                                </div>
+                                <div class="flex flex-wrap gap-2">
+                                    <button @click="copyText(asset.public_url, 'Copied image URL!')" class="flex-1 bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2 rounded transition">Copy URL</button>
+                                    <button @click="copyText('<img src=&quot;' + asset.public_url + '&quot; alt=&quot;' + asset.original_name.replace(/&quot;/g, '') + '&quot;>', 'Copied <img> tag!')" class="flex-1 bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2 rounded transition">Copy &lt;img&gt;</button>
+                                    <button @click="$dispatch('open-confirm', { action: 'delete-asset', targetId: asset.id, label: asset.original_name })" class="bg-red-700 hover:bg-red-600 text-xs text-white py-1.5 px-2.5 rounded transition">Delete</button>
+                                </div>
+                            </div>
+                        </div>
+                    </template>
+                    <div x-show="assets.length === 0" class="col-span-full bg-gray-800 rounded-lg p-8 text-center text-gray-500 border border-gray-700">No hosted images uploaded yet.</div>
+                </div>
+            </div>
+
+            <!-- Audit Log Sub-panel -->
+            <div x-show="adminSubTab === 'audit'" style="display: none;" x-data="auditPanel()" @admin-load-audit.window="fetchLogs()" class="space-y-4">
+                <div class="flex justify-between items-center">
+                    <h2 class="text-xl font-semibold text-white">Audit Log</h2>
+                    <button @click="fetchLogs()" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 px-3 py-1.5 rounded text-sm transition">Refresh</button>
+                </div>
+                <div class="bg-gray-800 rounded-lg border border-gray-700 overflow-x-auto">
+                    <table class="w-full text-left text-sm">
+                        <thead>
+                            <tr class="bg-gray-900 text-gray-400 uppercase text-xs border-b border-gray-700">
+                                <th class="px-4 py-3">Timestamp (UTC)</th>
+                                <th class="px-4 py-3">Actor</th>
+                                <th class="px-4 py-3">Action</th>
+                                <th class="px-4 py-3">Target</th>
+                                <th class="px-4 py-3">Details</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-700">
+                            <template x-for="entry in logs" :key="entry.id">
+                                <tr class="hover:bg-gray-700/30">
+                                    <td class="px-4 py-3 text-xs text-gray-400 font-mono whitespace-nowrap" x-text="entry.timestamp"></td>
+                                    <td class="px-4 py-3 text-gray-200" x-text="entry.actor_email"></td>
+                                    <td class="px-4 py-3"><span class="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-blue-300 font-mono text-xs" x-text="entry.action"></span></td>
+                                    <td class="px-4 py-3 text-gray-200 font-mono text-xs" x-text="entry.target"></td>
+                                    <td class="px-4 py-3 text-xs text-gray-400 font-mono" x-text="JSON.stringify(entry.details)"></td>
+                                </tr>
+                            </template>
+                            <tr x-show="logs.length === 0"><td colspan="5" class="px-4 py-8 text-center text-gray-500">No audit entries recorded yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
         {% endif %}
-
     </div>
 
-    <div x-data="domainSettingsModal()" @open-domain-settings.window="open($event.detail)" @refresh-admin-overrides.window="fetchOverrides()" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-50 overflow-y-auto">
+    <!-- DOMAIN MANAGEMENT MODAL -->
+    <div x-data="domainSettingsModal()" @open-domain-settings.window="open($event.detail)" @refresh-admin-overrides.window="fetchOverrides()" @domain-restored.window="onRestored($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-50 overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
             <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
-            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:align-middle sm:max-w-4xl sm:w-full border border-gray-700 flex flex-col max-h-[90vh]">
-                <div class="px-6 py-4 border-b border-gray-700 flex justify-between items-center bg-gray-900">
-                    <div class="flex items-center gap-4">
-                        <div><h3 class="text-lg font-bold text-white">Domain Management</h3><p class="text-sm text-blue-400" x-text="domain ? domain.domain_name : ''"></p></div>
-                        <div class="h-8 w-px bg-gray-700 ml-4"></div>
-                        <div class="flex gap-2 ml-4">
-                            <button @click="modalTab = 'settings'" :class="modalTab === 'settings' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Settings & Template</button>
+            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:align-middle sm:max-w-5xl sm:w-full border border-gray-700 flex flex-col max-h-[90vh]">
+                <div class="px-6 py-4 border-b border-gray-700 flex flex-wrap gap-3 justify-between items-center bg-gray-900">
+                    <div class="flex flex-wrap items-center gap-4">
+                        <div>
+                            <h3 class="text-lg font-bold text-white">Domain Management</h3>
+                            <p class="text-sm text-blue-400" x-text="domain ? domain.domain_name : ''"></p>
+                        </div>
+                        <div class="h-8 w-px bg-gray-700 hidden sm:block"></div>
+                        <div class="flex flex-wrap gap-2">
+                            <button @click="modalTab = 'settings'" :class="modalTab === 'settings' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Settings &amp; Templates</button>
                             <button @click="modalTab = 'users'; fetchOverrides();" :class="modalTab === 'users' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">User Overrides</button>
+                            <button @click="modalTab = 'revisions'; fetchRevisions();" :class="modalTab === 'revisions' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Revision History</button>
                         </div>
                     </div>
                     <button @click="show = false" class="text-gray-500 hover:text-gray-300"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
                 </div>
 
                 <div class="p-6 overflow-y-auto flex-grow bg-gray-800">
+                    <!-- TAB 1: SETTINGS & TEMPLATES -->
                     <div x-show="modalTab === 'settings'" class="space-y-6">
-                        
-                        <div class="bg-gray-900 p-4 rounded-lg border border-gray-700">
-                            <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider mb-4">General Settings</h4>
-                            
-                            <label class="flex items-center cursor-pointer mb-4">
+                        <div class="bg-gray-900 p-4 rounded-lg border border-gray-700 space-y-4">
+                            <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">General Settings</h4>
+
+                            <label class="flex items-center cursor-pointer">
                                 <div class="relative">
                                     <input type="checkbox" class="sr-only" x-model="allowOverrides">
                                     <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="allowOverrides ? 'bg-blue-500' : 'bg-gray-700'"></div>
@@ -181,7 +403,7 @@
                                 <div class="ml-3 text-sm font-medium text-gray-300">Allow Users to Override Signature</div>
                             </label>
 
-                            <label class="flex items-center cursor-pointer mb-4">
+                            <label class="flex items-center cursor-pointer">
                                 <div class="relative">
                                     <input type="checkbox" class="sr-only" x-model="injectOnReplies">
                                     <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="injectOnReplies ? 'bg-purple-500' : 'bg-gray-700'"></div>
@@ -190,7 +412,7 @@
                                 <div class="ml-3 text-sm font-medium text-gray-300">Enable Experimental Reply Injection <span class="text-gray-500 text-xs ml-2">(Applies signatures to email replies)</span></div>
                             </label>
 
-                            <label class="flex items-center cursor-pointer mb-4">
+                            <label class="flex items-center cursor-pointer">
                                 <div class="relative">
                                     <input type="checkbox" class="sr-only" x-model="trimWhitespace">
                                     <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="trimWhitespace ? 'bg-green-500' : 'bg-gray-700'"></div>
@@ -209,89 +431,186 @@
                             </label>
                         </div>
 
+                        <!-- Custom Authentik Attributes Per Domain -->
+                        <div class="bg-gray-900 p-4 rounded-lg border border-gray-700 space-y-3">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Custom Authentik Attributes</h4>
+                                    <p class="text-xs text-gray-400">Map extra Authentik user attributes to template variables like <code class="text-blue-300">{% raw %}{{ department }}{% endraw %}</code>.</p>
+                                </div>
+                                <button type="button" @click="addCustomAttribute()" class="bg-gray-700 hover:bg-gray-600 text-white px-3 py-1 rounded text-xs transition">+ Add Attribute</button>
+                            </div>
+                            <template x-if="customAttributes.length === 0">
+                                <p class="text-xs text-gray-500 italic">No custom attributes configured for this domain.</p>
+                            </template>
+                            <div class="space-y-2">
+                                <template x-for="(attr, idx) in customAttributes" :key="idx">
+                                    <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-gray-800 p-2 rounded border border-gray-700">
+                                        <input type="text" x-model="attr.key" placeholder="Template key (e.g. department)" class="sm:col-span-4 bg-gray-950 border border-gray-700 rounded px-2.5 py-1.5 text-xs text-blue-300 font-mono focus:outline-none focus:border-blue-500">
+                                        <input type="text" x-model="attr.authentik_attr" placeholder="Authentik attr (e.g. department)" class="sm:col-span-4 bg-gray-950 border border-gray-700 rounded px-2.5 py-1.5 text-xs text-green-300 font-mono focus:outline-none focus:border-blue-500">
+                                        <input type="text" x-model="attr.label" placeholder="Display label (e.g. Department)" class="sm:col-span-3 bg-gray-950 border border-gray-700 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500">
+                                        <button type="button" @click="removeCustomAttribute(idx)" class="sm:col-span-1 text-red-400 hover:text-red-300 text-xs font-medium text-center py-1">Remove</button>
+                                    </div>
+                                </template>
+                            </div>
+                        </div>
+
+                        <!-- Master Template Editor -->
                         <div>
-                            <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider mb-2">Master Template Editor</h4>
+                            <div class="flex items-center justify-between mb-2">
+                                <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Master Template Editor</h4>
+                                <button type="button" @click="$dispatch('open-guide')" class="text-xs text-blue-400 hover:text-blue-300">? Variables &amp; Conditionals Guide</button>
+                            </div>
                             <div class="bg-gray-900 rounded-lg border border-gray-700 overflow-hidden flex flex-col">
                                 <div class="relative p-4 bg-gray-900">
                                     <div id="domain-quill-lock" class="hidden absolute inset-4 z-20 bg-gray-900/95 backdrop-blur flex flex-col items-center justify-center text-center rounded shadow-lg border border-gray-700">
                                         <svg class="w-10 h-10 text-yellow-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
                                         <h3 class="text-lg font-bold text-white">Advanced Layout Detected</h3>
-                                        <p class="text-sm text-gray-300 mt-1 max-w-sm">Visual editing is locked to prevent data loss.</p>
+                                        <p class="text-sm text-gray-300 mt-1 max-w-sm">Visual editing is locked to prevent layout loss. Use Raw HTML below.</p>
                                     </div>
-                                    <div id="domain-quill-editor" class="h-[250px]"></div>
+                                    <div id="domain-quill-editor" class="h-[240px]"></div>
                                 </div>
                                 <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700">
-                                    <div class="flex justify-between items-center px-4 py-3">
-                                        <button @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors"><svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>Advanced: Edit Raw HTML</button>
-                                        <div class="flex gap-2">
-                                            <button @click="$dispatch('open-sanitizer', 'domain')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-4 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-2">
-                                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>Import HTML
-                                            </button>
-                                            <button @click="$dispatch('open-preview', { html: document.getElementById('domain-raw-html-editor').value, previewDomain: domain.domain_name })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-4 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-2">Live Preview</button>
+                                    <div class="flex flex-wrap gap-2 justify-between items-center px-4 py-3">
+                                        <button type="button" @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
+                                            <svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                            Advanced: Edit Raw HTML
+                                        </button>
+                                        <div class="flex flex-wrap gap-2">
+                                            <button type="button" @click="$dispatch('open-image-picker', 'domain')" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                            <button type="button" @click="$dispatch('open-sanitizer', 'domain')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Import HTML</button>
+                                            <button type="button" @click="$dispatch('open-preview', { mode: 'domain', html: document.getElementById('domain-raw-html-editor').value, footerEnabled: footerEnabled, footerHtml: document.getElementById('footer-raw-html-editor').value, domainName: domain.domain_name, customAttributes: customAttributes.filter(c => c.key.trim() || c.authentik_attr.trim()) })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Live Preview</button>
                                         </div>
                                     </div>
-                                    <div x-show="showHtml" style="display: none;" class="px-4 pb-4"><textarea id="domain-raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea></div>
+                                    <div x-show="showHtml" style="display: none;" class="px-4 pb-4">
+                                        <textarea id="domain-raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Domain-Wide Footer Editor -->
+                        <div class="bg-gray-900 rounded-lg border border-gray-700 p-4 space-y-4">
+                            <div class="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                    <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Domain-Wide Footer</h4>
+                                    <p class="text-xs text-gray-400">Appended below the main signature (or standalone if no signature is set). Suppressed if a user override is set to Disabled.</p>
+                                </div>
+                                <label class="flex items-center cursor-pointer">
+                                    <div class="relative">
+                                        <input type="checkbox" class="sr-only" x-model="footerEnabled">
+                                        <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="footerEnabled ? 'bg-indigo-500' : 'bg-gray-700'"></div>
+                                        <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition transform" :class="footerEnabled ? 'translate-x-4' : ''"></div>
+                                    </div>
+                                    <span class="ml-2 text-sm font-medium text-gray-200">Enable Footer</span>
+                                </label>
+                            </div>
+
+                            <div class="bg-gray-900 rounded-lg border border-gray-700 overflow-hidden flex flex-col">
+                                <div class="relative p-4 bg-gray-900">
+                                    <div id="footer-quill-lock" class="hidden absolute inset-4 z-20 bg-gray-900/95 backdrop-blur flex flex-col items-center justify-center text-center rounded shadow-lg border border-gray-700">
+                                        <svg class="w-10 h-10 text-yellow-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
+                                        <h3 class="text-lg font-bold text-white">Advanced Layout Detected</h3>
+                                        <p class="text-sm text-gray-300 mt-1 max-w-sm">Visual editing is locked to prevent layout loss. Use Raw HTML below.</p>
+                                    </div>
+                                    <div id="footer-quill-editor" class="h-[180px]"></div>
+                                </div>
+                                <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700">
+                                    <div class="flex flex-wrap gap-2 justify-between items-center px-4 py-3">
+                                        <button type="button" @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
+                                            <svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                            Advanced: Edit Footer Raw HTML
+                                        </button>
+                                        <div class="flex flex-wrap gap-2">
+                                            <button type="button" @click="$dispatch('open-image-picker', 'footer')" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                            <button type="button" @click="$dispatch('open-sanitizer', 'footer')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Import HTML</button>
+                                            <button type="button" @click="$dispatch('open-preview', { mode: 'footer', html: document.getElementById('domain-raw-html-editor').value, footerHtml: document.getElementById('footer-raw-html-editor').value, domainName: domain.domain_name, customAttributes: customAttributes.filter(c => c.key.trim() || c.authentik_attr.trim()) })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Preview With Footer</button>
+                                        </div>
+                                    </div>
+                                    <div x-show="showHtml" style="display: none;" class="px-4 pb-4">
+                                        <textarea id="footer-raw-html-editor" class="w-full h-40 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea>
+                                    </div>
                                 </div>
                             </div>
                         </div>
                     </div>
 
+                    <!-- TAB 2: USER OVERRIDES -->
                     <div x-show="modalTab === 'users'" style="display: none;" class="space-y-4">
-                        <div class="flex justify-between items-center">
+                        <div class="flex flex-wrap gap-2 justify-between items-center">
                             <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Active User Overrides</h4>
                             <div class="flex gap-2">
-                                <input type="text" x-model="newOverrideEmail" placeholder="user@domain.com" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
-                                <button @click="loadAdminEditor(newOverrideEmail)" class="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded text-sm transition">+ Add / Edit</button>
+                                <input type="text" x-model="newOverrideEmail" :placeholder="'user@' + (domain ? domain.domain_name : 'domain.com')" class="bg-gray-900 border border-gray-700 rounded px-3 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
+                                <button type="button" @click="loadAdminEditor(newOverrideEmail)" class="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded text-sm transition">+ Add / Edit</button>
                             </div>
                         </div>
 
                         <div x-show="editingUserEmail !== ''" class="bg-gray-900 border border-blue-900 rounded-lg overflow-hidden mb-6 flex flex-col">
-                            <div class="bg-blue-900/30 px-4 py-2 flex justify-between items-center border-b border-blue-900">
+                            <div class="bg-blue-900/30 px-4 py-2.5 flex flex-wrap gap-3 justify-between items-center border-b border-blue-900">
                                 <span class="text-sm font-medium text-blue-200">Editing: <span x-text="editingUserEmail" class="text-white"></span></span>
-                                <div class="flex gap-4">
+                                <div class="flex flex-wrap items-center gap-4">
                                     <label class="flex items-center cursor-pointer border-r border-blue-800 pr-4">
-                                        <div class="relative"><input type="checkbox" class="sr-only" x-model="editingUserDisabled"><div class="block bg-gray-700 w-8 h-4 rounded-full"></div><div class="dot absolute left-1 top-0.5 bg-white w-3 h-3 rounded-full transition transform" :class="editingUserDisabled ? 'translate-x-3 bg-red-500' : ''"></div></div>
+                                        <div class="relative">
+                                            <input type="checkbox" class="sr-only" x-model="editingUserDisabled">
+                                            <div class="block w-8 h-4 rounded-full transition-colors" :class="editingUserDisabled ? 'bg-red-700' : 'bg-gray-700'"></div>
+                                            <div class="dot absolute left-1 top-0.5 bg-white w-3 h-3 rounded-full transition transform" :class="editingUserDisabled ? 'translate-x-3' : ''"></div>
+                                        </div>
                                         <div class="ml-2 text-xs font-medium text-gray-300">Disable Signature</div>
                                     </label>
-                                    <button @click="saveAdminOverride()" class="text-xs bg-blue-600 hover:bg-blue-500 text-white px-2 py-1 rounded transition">Save User</button>
-                                    <button @click="editingUserEmail = ''" class="text-xs text-gray-400 hover:text-white">Cancel</button>
+                                    <label class="flex items-center cursor-pointer border-r border-blue-800 pr-4">
+                                        <div class="relative">
+                                            <input type="checkbox" class="sr-only" x-model="editingUserSetByAdmin">
+                                            <div class="block w-8 h-4 rounded-full transition-colors" :class="editingUserSetByAdmin ? 'bg-blue-600' : 'bg-gray-700'"></div>
+                                            <div class="dot absolute left-1 top-0.5 bg-white w-3 h-3 rounded-full transition transform" :class="editingUserSetByAdmin ? 'translate-x-3' : ''"></div>
+                                        </div>
+                                        <div class="ml-2 text-xs font-medium text-gray-300">Enforce Override</div>
+                                    </label>
+                                    <button type="button" @click="saveAdminOverride()" class="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1 rounded transition">Save User</button>
+                                    <button type="button" @click="editingUserEmail = ''" class="text-xs text-gray-400 hover:text-white">Cancel</button>
                                 </div>
                             </div>
                             <div class="relative p-4 bg-gray-900" :class="editingUserDisabled ? 'opacity-50 pointer-events-none' : ''">
                                 <div id="admin-quill-lock" class="hidden absolute inset-4 z-20 bg-gray-900/95 backdrop-blur flex flex-col items-center justify-center text-center rounded shadow-lg border border-gray-700">
                                     <svg class="w-10 h-10 text-yellow-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
                                     <h3 class="text-lg font-bold text-white">Advanced Layout Detected</h3>
-                                    <p class="text-sm text-gray-300 mt-1 max-w-sm">Visual editing is locked to prevent data loss.</p>
+                                    <p class="text-sm text-gray-300 mt-1 max-w-sm">Visual editing is locked to prevent layout loss.</p>
                                 </div>
                                 <div id="admin-quill-editor" class="h-[200px]"></div>
                             </div>
-                            <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700" :class="editingUserDisabled ? 'opacity-50 pointer-events-none' : ''">
-                                <div class="flex justify-between items-center px-4 py-3">
-                                    <button @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors"><svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>Advanced: Edit Raw HTML</button>
-                                    <div class="flex gap-2">
-                                        <button @click="$dispatch('open-sanitizer', 'admin')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-4 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-2">
-                                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>Import HTML
-                                        </button>
-                                        <button @click="$dispatch('open-preview', { html: document.getElementById('admin-raw-html-editor').value, previewEmail: editingUserEmail })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-4 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-2">Live Preview</button>
+                            <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700">
+                                <div class="flex flex-wrap gap-2 justify-between items-center px-4 py-3">
+                                    <button type="button" @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
+                                        <svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                        Advanced: Edit Raw HTML
+                                    </button>
+                                    <div class="flex flex-wrap gap-2">
+                                        <button type="button" @click="$dispatch('open-image-picker', 'admin')" :disabled="editingUserDisabled" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-40 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                        <button type="button" @click="$dispatch('open-sanitizer', 'admin')" :disabled="editingUserDisabled" class="bg-green-700 hover:bg-green-600 disabled:opacity-40 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Import HTML</button>
+                                        <button type="button" @click="$dispatch('open-preview', { mode: 'admin_user', html: document.getElementById('admin-raw-html-editor').value, targetEmail: editingUserEmail, domainName: domain.domain_name, isDisabled: editingUserDisabled })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Live Preview</button>
                                     </div>
                                 </div>
-                                <div x-show="showHtml" style="display: none;" class="px-4 pb-4"><textarea id="admin-raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea></div>
+                                <div x-show="showHtml" style="display: none;" class="px-4 pb-4">
+                                    <textarea id="admin-raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea>
+                                </div>
                             </div>
                         </div>
 
                         <div class="bg-gray-900 rounded-lg border border-gray-700">
                             <table class="w-full text-left text-sm">
-                                <thead class="border-b border-gray-700 text-gray-400"><tr><th class="px-4 py-2 font-medium">User Email</th><th class="px-4 py-2 font-medium text-right">Actions</th></tr></thead>
+                                <thead class="border-b border-gray-700 text-gray-400">
+                                    <tr><th class="px-4 py-2 font-medium">User Email</th><th class="px-4 py-2 font-medium text-right">Actions</th></tr>
+                                </thead>
                                 <tbody class="divide-y divide-gray-800">
-                                    <template x-for="user in userOverrides" :key="user.id">
+                                    <template x-for="ov in userOverrides" :key="ov.id">
                                         <tr class="hover:bg-gray-800 transition">
-                                            <td class="px-4 py-3 text-gray-200 flex items-center gap-3">
-                                                <span x-text="user.user_email"></span>
-                                                <span x-show="user.is_disabled" class="bg-red-900/50 text-red-400 text-[10px] uppercase font-bold px-2 py-0.5 rounded border border-red-800">Disabled</span>
+                                            <td class="px-4 py-3 text-gray-200 flex flex-wrap items-center gap-2">
+                                                <span x-text="ov.user_email"></span>
+                                                <span x-show="ov.is_disabled" class="bg-red-900/50 text-red-400 text-[10px] uppercase font-bold px-2 py-0.5 rounded border border-red-800">Disabled</span>
+                                                <span x-show="ov.set_by_admin && !ov.is_disabled" class="bg-blue-900/50 text-blue-300 text-[10px] uppercase font-bold px-2 py-0.5 rounded border border-blue-800">Admin Enforced</span>
                                             </td>
                                             <td class="px-4 py-3 text-right space-x-3">
-                                                <button @click="loadAdminEditor(user.user_email, user.html_content, user.is_disabled)" class="text-blue-400 hover:text-blue-300">Edit</button>
-                                                <button @click="$dispatch('open-confirm', { action: 'clear-admin', targetId: user.id })" class="text-red-400 hover:text-red-300">Clear</button>
+                                                <button type="button" @click="loadAdminEditor(ov.user_email, ov.html_content, ov.is_disabled, ov.set_by_admin)" class="text-blue-400 hover:text-blue-300">Edit</button>
+                                                <button type="button" @click="$dispatch('open-confirm', { action: 'clear-admin', targetId: ov.id })" class="text-red-400 hover:text-red-300">Clear</button>
                                             </td>
                                         </tr>
                                     </template>
@@ -300,242 +619,223 @@
                             </table>
                         </div>
                     </div>
+
+                    <!-- TAB 3: REVISION HISTORY -->
+                    <div x-show="modalTab === 'revisions'" style="display: none;" class="space-y-4">
+                        <div class="flex justify-between items-center">
+                            <h4 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Template Revision History</h4>
+                            <button type="button" @click="fetchRevisions()" class="text-xs bg-gray-900 border border-gray-700 text-gray-300 px-3 py-1 rounded hover:bg-gray-700">Refresh</button>
+                        </div>
+                        <div class="bg-gray-900 rounded-lg border border-gray-700 overflow-x-auto">
+                            <table class="w-full text-left text-sm">
+                                <thead class="border-b border-gray-700 text-gray-400 text-xs uppercase">
+                                    <tr>
+                                        <th class="px-4 py-2.5">Saved At (UTC)</th>
+                                        <th class="px-4 py-2.5">Author</th>
+                                        <th class="px-4 py-2.5">Note</th>
+                                        <th class="px-4 py-2.5">Footer</th>
+                                        <th class="px-4 py-2.5 text-right">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody class="divide-y divide-gray-800">
+                                    <template x-for="rev in revisions" :key="rev.id">
+                                        <tr class="hover:bg-gray-800/60">
+                                            <td class="px-4 py-3 font-mono text-xs text-gray-400" x-text="rev.created_at"></td>
+                                            <td class="px-4 py-3 text-gray-200" x-text="rev.saved_by"></td>
+                                            <td class="px-4 py-3 text-gray-400 text-xs" x-text="rev.note || 'Update'"></td>
+                                            <td class="px-4 py-3 text-xs" x-text="rev.footer_enabled ? 'Enabled' : 'Off'"></td>
+                                            <td class="px-4 py-3 text-right space-x-3">
+                                                <button type="button" @click="$dispatch('open-preview', { mode: 'domain', html: rev.template_html, footerEnabled: rev.footer_enabled, footerHtml: rev.footer_html, domainName: domain.domain_name, customAttributes: rev.custom_attributes })" class="text-blue-400 hover:text-blue-300 text-xs">Preview</button>
+                                                <button type="button" @click="$dispatch('open-confirm', { action: 'restore-revision', domain: domain, targetId: rev.id, label: rev.created_at })" class="text-yellow-400 hover:text-yellow-300 text-xs font-medium">Restore</button>
+                                            </td>
+                                        </tr>
+                                    </template>
+                                    <tr x-show="revisions.length === 0"><td colspan="5" class="px-4 py-6 text-center text-gray-500">No revisions saved yet.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
                 </div>
 
                 <div x-show="modalTab === 'settings'" class="bg-gray-900 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
-                    <button @click="$dispatch('save-domain-settings', {domain: domain, allowOverrides: allowOverrides, injectOnReplies: injectOnReplies, trimWhitespace: trimWhitespace, stripDeviceSignatures: stripDeviceSignatures, html: document.getElementById('domain-raw-html-editor').value}); show = false;" class="ml-3 px-6 py-2 bg-blue-600 text-white rounded shadow hover:bg-blue-500 text-sm font-medium transition">Save Settings</button>
-                    <button @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-300 rounded hover:bg-gray-600 text-sm font-medium transition">Close</button>
+                    <button type="button" @click="saveDomainSettings()" class="ml-3 px-6 py-2 bg-blue-600 text-white rounded shadow hover:bg-blue-500 text-sm font-medium transition">Save Settings</button>
+                    <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-300 rounded hover:bg-gray-600 text-sm font-medium transition">Close</button>
                 </div>
-                <div x-show="modalTab === 'users'" class="bg-gray-900 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
-                    <button @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-300 rounded hover:bg-gray-600 text-sm font-medium transition">Close Manager</button>
+                <div x-show="modalTab !== 'settings'" class="bg-gray-900 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
+                    <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-300 rounded hover:bg-gray-600 text-sm font-medium transition">Close Manager</button>
                 </div>
             </div>
         </div>
     </div>
 
-    <div x-data="{ show: false, rawInput: '', targetEditor: '' }" 
-         @open-sanitizer.window="show = true; targetEditor = $event.detail; rawInput = ''; setTimeout(() => $refs.sanitizerInput.focus(), 100);" 
-         @keydown.escape.window="show = false" 
-         x-show="show" style="display: none;" class="fixed inset-0 z-[70] overflow-y-auto">
+    <!-- IMPORT HTML MODAL (Server-Side Sanitization) -->
+    <div x-data="sanitizerModal()" @open-sanitizer.window="open($event.detail, $refs.sanitizerInput)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[70] overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
             <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
             <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl border border-gray-700 sm:my-8 sm:align-middle sm:max-w-3xl w-full transform transition-all flex flex-col">
                 <div class="px-6 py-5 border-b border-gray-700 bg-gray-900">
                     <h3 class="text-xl font-bold text-white mb-2">Import HTML Signature</h3>
-                    <p class="text-sm text-gray-400">Online generators wrap code in full-page tags (<code>&lt;html&gt;</code>, <code>&lt;head&gt;</code>) that will break email layouts. Paste your raw generator code here. The browser will safely extract the core table structure and strip out the dangerous tags.</p>
+                    <p class="text-sm text-gray-400">Paste HTML from an external signature generator below. OpenSigWeave strips unsafe tags, scripts, and event handlers on the server while keeping email table layouts and conditional placeholders intact.</p>
                 </div>
                 <div class="p-6 bg-gray-800">
                     <textarea x-ref="sanitizerInput" x-model="rawInput" placeholder="Paste your <!DOCTYPE HTML>... code here" class="w-full h-64 bg-gray-950 border border-gray-600 rounded-lg p-3 text-green-400 font-mono text-sm focus:outline-none focus:border-blue-500"></textarea>
                 </div>
                 <div class="bg-gray-900 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
-                    <button @click="$dispatch('sanitize-html', { html: rawInput, target: targetEditor }); show = false;" class="ml-3 px-6 py-2 bg-blue-600 text-white rounded hover:bg-blue-500 text-sm font-medium transition shadow flex items-center gap-2">
-                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
-                        Sanitize & Import
+                    <button type="button" @click="submit()" :disabled="loading" class="ml-3 px-6 py-2 bg-blue-600 text-white rounded hover:bg-blue-500 disabled:opacity-50 text-sm font-medium transition shadow">
+                        <span x-text="loading ? 'Sanitizing...' : 'Sanitize & Import'"></span>
                     </button>
-                    <button @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium transition">Cancel</button>
+                    <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium transition">Cancel</button>
                 </div>
             </div>
         </div>
     </div>
 
-    <div x-data="{ show: false, previewHtml: '' }" 
-         @open-preview.window="
-            show = true; 
-            let raw = $event.detail.html; 
-            
-            let pEmail = $event.detail.previewEmail || userData.email;
-            let pDomain = $event.detail.previewDomain || pEmail.split('@')[1] || '';
-            
-            let pFirst = userData.first_name;
-            let pLast = userData.last_name;
-            let pTitle = userData.title;
-            let pPhone = userData.phone;
-
-            if ($event.detail.previewEmail) {
-                let namePart = pEmail.split('@')[0];
-                let parts = namePart.split('.');
-                pFirst = parts[0] ? parts[0].charAt(0).toUpperCase() + parts[0].slice(1) : 'User';
-                pLast = parts[1] ? parts[1].charAt(0).toUpperCase() + parts[1].slice(1) : '';
-                pTitle = 'Title (Preview)';
-                pPhone = 'Phone (Preview)';
-            }
-
-            raw = raw.replace(/\{\{\s*first_name\s*\}\}/g, pFirst)
-                     .replace(/\{\{\s*last_name\s*\}\}/g, pLast)
-                     .replace(/\{\{\s*title\s*\}\}/g, pTitle)
-                     .replace(/\{\{\s*phone\s*\}\}/g, pPhone)
-                     .replace(/\{\{\s*email\s*\}\}/g, pEmail)
-                     .replace(/\{\{\s*domain_name\s*\}\}/g, pDomain);
-            
-            previewHtml = raw;
-         " 
-         @keydown.escape.window="show = false" 
-         x-show="show" style="display: none;" class="fixed inset-0 z-[60] overflow-y-auto">
+    <!-- SANDBOXED LIVE PREVIEW MODAL -->
+    <div x-data="previewModal()" @open-preview.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[60] overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
             <div x-show="show" class="fixed inset-0 bg-gray-900/90 backdrop-blur-sm transition-opacity" @click="show = false"></div>
-            <div x-show="show" class="relative inline-block align-bottom bg-white rounded-lg text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:align-middle sm:max-w-2xl sm:w-full border border-gray-300">
-                <div class="bg-gray-100 px-6 py-4 border-b border-gray-300 flex justify-between items-center">
-                    <h3 class="text-lg font-bold text-gray-900">Live Signature Preview</h3>
-                    <button @click="show = false" class="text-gray-500 hover:text-gray-800"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl transform transition-all sm:my-8 sm:align-middle sm:max-w-3xl sm:w-full border border-gray-700">
+                <div class="bg-gray-900 px-6 py-4 border-b border-gray-700 flex flex-wrap gap-3 justify-between items-center">
+                    <h3 class="text-lg font-bold text-white">Live Signature Preview</h3>
+                    <div class="flex flex-wrap items-center gap-2 text-xs">
+                        <button type="button" @click="viewMode = 'html'" :class="viewMode === 'html' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">HTML</button>
+                        <button type="button" @click="viewMode = 'text'" :class="viewMode === 'text' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">Plain Text</button>
+                        <button type="button" x-show="viewMode === 'html'" @click="darkBg = !darkBg" class="px-3 py-1 rounded bg-gray-800 text-gray-300 border border-gray-700" x-text="darkBg ? 'Light Bg' : 'Dark Bg'"></button>
+                        <button type="button" x-show="viewMode === 'html'" @click="mobileWidth = !mobileWidth" class="px-3 py-1 rounded bg-gray-800 text-gray-300 border border-gray-700" x-text="mobileWidth ? 'Desktop Width' : 'Mobile (360px)'"></button>
+                        <button type="button" @click="show = false" class="ml-2 text-gray-400 hover:text-white"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                    </div>
                 </div>
-                <div class="p-8 text-black text-sm" x-html="previewHtml"></div>
+                <div class="p-6 bg-gray-800 space-y-3">
+                    <div x-show="loading" class="text-sm text-gray-400 py-8 text-center">Rendering preview...</div>
+                    <template x-if="!loading && isDisabled">
+                        <div class="bg-red-900/30 border border-red-800 text-red-200 rounded-lg p-4 text-sm">Signatures and domain-wide footers are disabled for this user via Kill Switch.</div>
+                    </template>
+                    <template x-if="!loading && !isDisabled">
+                        <div class="space-y-3">
+                            <div x-show="viewMode === 'html'" class="flex justify-center bg-gray-900 p-4 rounded border border-gray-700">
+                                <iframe sandbox="" :srcdoc="iframeSrcdoc" :style="mobileWidth ? 'width: 360px' : 'width: 100%'" class="min-h-[260px] rounded border border-gray-600 transition-all"></iframe>
+                            </div>
+                            <pre x-show="viewMode === 'text'" class="bg-gray-950 text-green-400 font-mono text-xs p-4 rounded border border-gray-700 whitespace-pre-wrap min-h-[200px]" x-text="previewText || '(empty)'"></pre>
+                            <p x-show="includesFooter" class="text-xs text-gray-400 italic text-center" x-text="footerOnly ? 'Note: Showing the domain-wide footer only (managed by your administrator).' : 'Note: The footer below the signature is a domain-wide setting managed by your administrator.'"></p>
+                        </div>
+                    </template>
+                </div>
             </div>
         </div>
     </div>
-    
-    <div x-data="{ show: false, domainName: '' }" @open-add-domain.window="show = true; domainName = ''; setTimeout(() => $refs.domainInput.focus(), 100);" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[60] overflow-y-auto"><div class="flex items-center justify-center min-h-screen px-4"><div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div><div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-xl border border-gray-700 sm:max-w-lg w-full transform transition-all"><div class="px-6 pt-6 pb-4"><h3 class="text-xl font-bold text-white mb-4">Register New Mail Domain</h3><input type="text" x-ref="domainInput" x-model="domainName" @keydown.enter="$dispatch('submit-new-domain', domainName); show = false;" placeholder="e.g., hatsthings.com" class="w-full bg-gray-900 border border-gray-600 rounded-lg px-4 py-2.5 text-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500"></div><div class="bg-gray-800/50 px-6 py-4 flex flex-row-reverse border-t border-gray-700"><button @click="$dispatch('submit-new-domain', domainName); show = false;" class="ml-3 px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 text-sm font-medium">Register Domain</button><button @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium">Cancel</button></div></div></div></div>
-    
-    <div x-data="{ show: false, domain: null, action: '', title: '', message: '', targetId: null }" @open-confirm.window="show = true; action = $event.detail.action; domain = $event.detail.domain || null; targetId = $event.detail.targetId || null; if (action === 'toggle') { title = (domain.is_active ? 'Disable' : 'Enable') + ' Domain?'; message = 'Are you sure you want to ' + (domain.is_active ? 'disable' : 'enable') + ' ' + domain.domain_name + '?'; } else if (action === 'delete') { title = 'Delete Domain?'; message = 'CRITICAL WARNING: Delete ' + domain.domain_name + ' permanently?'; } else if (action === 'clear-user') { title = 'Clear Custom Signature?'; message = 'Are you sure you want to clear your custom signature? Your emails will revert to the domain\'s default template.'; } else if (action === 'clear-admin') { title = 'Clear User Override?'; message = 'Are you sure you want to permanently delete this user\'s custom signature?'; }" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[60] overflow-y-auto"><div class="flex items-center justify-center min-h-screen px-4"><div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div><div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-xl border border-gray-700 sm:max-w-lg w-full transform transition-all"><div class="px-6 pt-6 pb-4 sm:flex sm:items-start"><div class="mx-auto flex-shrink-0 flex items-center justify-center h-12 w-12 rounded-full sm:mx-0 sm:h-10 sm:w-10" :class="(action === 'delete' || action === 'clear-user' || action === 'clear-admin') ? 'bg-red-900' : 'bg-yellow-900'"><svg class="h-6 w-6" :class="(action === 'delete' || action === 'clear-user' || action === 'clear-admin') ? 'text-red-400' : 'text-yellow-400'" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg></div><div class="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left"><h3 class="text-lg font-medium text-white" x-text="title"></h3><p class="text-sm text-gray-300 mt-2" x-text="message"></p></div></div><div class="bg-gray-800/50 px-6 py-4 flex flex-row-reverse border-t border-gray-700"><button @click="$dispatch('confirm-action', {domain: domain, action: action, targetId: targetId}); show = false;" class="ml-3 px-4 py-2 text-white rounded text-sm font-medium" :class="(action === 'delete' || action === 'clear-user' || action === 'clear-admin') ? 'bg-red-600 hover:bg-red-700' : 'bg-yellow-600 hover:bg-yellow-700'">Confirm</button><button @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium">Cancel</button></div></div></div></div>
 
-    <script>
-        var quill, domainQuill, adminQuill;
-        const notify = (msg, type = 'success') => window.dispatchEvent(new CustomEvent('notify', { detail: { msg, type } }));
+    <!-- EDITOR GUIDE MODAL -->
+    <div x-data="{ show: false }" @open-guide.window="show = true" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[75] overflow-y-auto">
+        <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
+            <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
+            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl border border-gray-700 sm:my-8 sm:align-middle sm:max-w-2xl w-full">
+                <div class="bg-gray-900 px-6 py-4 border-b border-gray-700 flex justify-between items-center">
+                    <h3 class="text-lg font-bold text-white">Signature Editor &amp; Template Guide</h3>
+                    <button type="button" @click="show = false" class="text-gray-400 hover:text-white"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                </div>
+                <div class="p-6 space-y-5 text-sm text-gray-300 max-h-[75vh] overflow-y-auto">
+                    <div>
+                        <h4 class="font-semibold text-white mb-1.5">1. Dynamic Variables</h4>
+                        <p class="text-gray-400 mb-2">Insert live Authentik profile fields anywhere in text, links (<code class="text-blue-300">{% raw %}mailto:{{ email }}{% endraw %}</code>), or tables:</p>
+                        <code class="block bg-gray-950 p-3 rounded border border-gray-700 text-xs text-green-400 font-mono">{% raw %}&lt;strong&gt;{{ first_name }} {{ last_name }}&lt;/strong&gt;&lt;br&gt;{{ title }}{% endraw %}</code>
+                    </div>
+                    <div>
+                        <h4 class="font-semibold text-white mb-1.5">2. Conditional Blocks (Hide Blank Fields Cleanly)</h4>
+                        <p class="text-gray-400 mb-2">Avoid dangling separators like <code class="text-gray-300">| </code> or blank rows when a user lacks a phone number or custom attribute:</p>
+                        <pre class="bg-gray-950 p-3 rounded border border-gray-700 text-xs text-green-400 font-mono whitespace-pre-wrap">{% raw %}{{#if phone}}Phone: {{ phone }}{{/if}}
+{{#if title}}{{ title }}{{else}}Team Member{{/if}}
+{{#unless phone}}Email only{{/unless}}{% endraw %}</pre>
+                        <p class="text-xs text-gray-400 mt-2">Conditionals can wrap <code class="text-blue-300">&lt;tr&gt;</code> rows inside tables using the Raw HTML editor.</p>
+                    </div>
+                    <div>
+                        <h4 class="font-semibold text-white mb-1.5">3. Visual Editor Lock &amp; HTML Import</h4>
+                        <p class="text-gray-400">When a template contains <code class="text-blue-300">&lt;table&gt;</code> tags, the rich-text editor locks automatically so Quill doesn't strip table layouts. Use <strong>Import HTML</strong> to sanitize pasted HTML from external generators, then adjust in <strong>Edit Raw HTML</strong>.</p>
+                    </div>
+                    <div>
+                        <h4 class="font-semibold text-white mb-1.5">4. Hosted Images vs. Base64</h4>
+                        <p class="text-gray-400">Use <strong>Insert Image</strong> to pick a company logo uploaded by an admin (clean HTTPS URLs) rather than pasting raw images, which Outlook and Gmail often block.</p>
+                    </div>
+                </div>
+                <div class="bg-gray-900 px-6 py-3 flex justify-end border-t border-gray-700">
+                    <button type="button" @click="show = false" class="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm">Got it</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
-        // THE SMART LOCK ENGINE
-        function toggleLock(lockId, rawId) {
-            const rawVal = document.getElementById(rawId).value.toLowerCase();
-            const lockEl = document.getElementById(lockId);
-            if (lockEl) {
-                if (rawVal.includes('<table')) lockEl.classList.remove('hidden');
-                else lockEl.classList.add('hidden');
-            }
-        }
-        function checkAllLocks() {
-            toggleLock('user-quill-lock', 'raw-html-editor');
-            toggleLock('domain-quill-lock', 'domain-raw-html-editor');
-            toggleLock('admin-quill-lock', 'admin-raw-html-editor');
-        }
+    <!-- HOSTED IMAGE PICKER MODAL -->
+    <div x-data="imagePickerModal()" @open-image-picker.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[75] overflow-y-auto">
+        <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
+            <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
+            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl border border-gray-700 sm:my-8 sm:align-middle sm:max-w-2xl w-full">
+                <div class="bg-gray-900 px-6 py-4 border-b border-gray-700 flex justify-between items-center">
+                    <h3 class="text-lg font-bold text-white">Insert Hosted Image</h3>
+                    <button type="button" @click="show = false" class="text-gray-400 hover:text-white"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                </div>
+                <div class="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
+                    <div>
+                        <h4 class="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Uploaded Company Assets</h4>
+                        <div x-show="assets.length === 0" class="text-sm text-gray-500 bg-gray-900 p-4 rounded border border-gray-700">No hosted assets uploaded yet. Admins can upload images in Admin → Image Assets.</div>
+                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                            <template x-for="asset in assets" :key="asset.id">
+                                <button type="button" @click="insertUrl(asset.public_url, asset.original_name)" class="bg-gray-900 hover:border-blue-500 border border-gray-700 rounded-lg p-2 text-left transition flex flex-col gap-2">
+                                    <div class="h-20 bg-white rounded flex items-center justify-center p-2">
+                                        <img :src="asset.url" :alt="asset.original_name" class="max-h-full max-w-full object-contain">
+                                    </div>
+                                    <span class="text-xs text-gray-300 truncate block" x-text="asset.original_name"></span>
+                                </button>
+                            </template>
+                        </div>
+                    </div>
+                    <div class="border-t border-gray-700 pt-4 space-y-2">
+                        <h4 class="text-xs font-semibold text-gray-400 uppercase tracking-wider">Or Paste External HTTPS Image URL</h4>
+                        <div class="flex gap-2">
+                            <input type="url" x-model="externalUrl" placeholder="https://yourdomain.com/logo.png" class="flex-1 bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                            <button type="button" @click="insertUrl(externalUrl, 'Image')" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded text-sm">Insert</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
 
-        document.addEventListener('DOMContentLoaded', async function() {
-            const tb = [['bold', 'italic', 'underline'], [{ 'color': [] }, { 'background': [] }], [{ 'list': 'ordered'}, { 'list': 'bullet' }], ['link', 'image'], ['clean']];
-            quill = new Quill('#quill-editor', { theme: 'snow', modules: { toolbar: tb }});
-            domainQuill = new Quill('#domain-quill-editor', { theme: 'snow', modules: { toolbar: tb }});
-            
-            quill.on('text-change', (d, old, source) => { if (source === 'user') { document.getElementById('raw-html-editor').value = quill.root.innerHTML; checkAllLocks(); } });
-            document.getElementById('raw-html-editor').addEventListener('input', function() { quill.root.innerHTML = this.value; checkAllLocks(); });
-            
-            domainQuill.on('text-change', (d, old, source) => { if (source === 'user') { document.getElementById('domain-raw-html-editor').value = domainQuill.root.innerHTML; checkAllLocks(); } });
-            document.getElementById('domain-raw-html-editor').addEventListener('input', function() { domainQuill.root.innerHTML = this.value; checkAllLocks(); });
+    <!-- ADD DOMAIN MODAL -->
+    <div x-data="{ show: false, domainName: '' }" @open-add-domain.window="show = true; domainName = ''; setTimeout(() => $refs.domainInput.focus(), 100);" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[60] overflow-y-auto">
+        <div class="flex items-center justify-center min-h-screen px-4">
+            <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
+            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-xl border border-gray-700 sm:max-w-lg w-full transform transition-all">
+                <div class="px-6 pt-6 pb-4">
+                    <h3 class="text-xl font-bold text-white mb-4">Register New Mail Domain</h3>
+                    <input type="text" x-ref="domainInput" x-model="domainName" @keydown.enter="$dispatch('submit-new-domain', domainName); show = false;" placeholder="e.g., example.com" class="w-full bg-gray-900 border border-gray-600 rounded-lg px-4 py-2.5 text-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500">
+                </div>
+                <div class="bg-gray-800/50 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
+                    <button type="button" @click="$dispatch('submit-new-domain', domainName); show = false;" class="ml-3 px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 text-sm font-medium">Register Domain</button>
+                    <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium">Cancel</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
-            if(!{{ 'true' if can_edit else 'false' }}) { quill.disable(); }
-
-            const res = await fetch('/api/my-signature');
-            if(res.ok) {
-                const data = await res.json();
-                document.getElementById('raw-html-editor').value = data.html_content;
-                quill.root.innerHTML = data.html_content;
-                checkAllLocks();
-            }
-        });
-
-        window.addEventListener('sanitize-html', (e) => {
-            const { html, target } = e.detail;
-            if (!html) return;
-
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-            let cleanHtml = doc.body.innerHTML.trim();
-            cleanHtml = cleanHtml.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-
-            if (target === 'personal') {
-                document.getElementById('raw-html-editor').value = cleanHtml;
-                quill.root.innerHTML = cleanHtml;
-            } else if (target === 'domain') {
-                document.getElementById('domain-raw-html-editor').value = cleanHtml;
-                domainQuill.root.innerHTML = cleanHtml;
-            } else if (target === 'admin') {
-                document.getElementById('admin-raw-html-editor').value = cleanHtml;
-                if(adminQuill) adminQuill.root.innerHTML = cleanHtml;
-            }
-            checkAllLocks();
-            notify("Signature successfully imported and sanitized!");
-        });
-
-        async function saveUserSignature() {
-            const finalHtml = document.getElementById('raw-html-editor').value;
-            const res = await fetch('/api/my-signature', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ html_content: finalHtml }) });
-            if(res.ok) notify("Signature saved successfully!"); else notify("Failed to save.", "error");
-        }
-
-        function domainManager() { return { domains: [], async fetchDomains() { this.domains = await (await fetch('/domains/')).json(); } } }
-
-        function domainSettingsModal() {
-            return {
-                show: false, domain: null, allowOverrides: true, injectOnReplies: false, trimWhitespace: true, stripDeviceSignatures: false, modalTab: 'settings', userOverrides: [], newOverrideEmail: '', editingUserEmail: '', editingUserDisabled: false,
-                open(domainData) {
-                    this.show = true; this.domain = domainData; this.allowOverrides = domainData.allow_overrides; this.injectOnReplies = domainData.inject_on_replies; this.trimWhitespace = domainData.trim_whitespace; this.stripDeviceSignatures = domainData.strip_device_signatures; this.modalTab = 'settings'; this.editingUserEmail = '';
-                    
-                    setTimeout(() => { 
-                        document.getElementById('domain-raw-html-editor').value = domainData.template_html;
-                        domainQuill.root.innerHTML = domainData.template_html; 
-                        checkAllLocks();
-                    }, 50);
-                    
-                    if(!adminQuill) {
-                        adminQuill = new Quill('#admin-quill-editor', { theme: 'snow', modules: { toolbar: [['bold', 'italic', 'underline'], [{ 'color': [] }, { 'background': [] }], ['link', 'image'], ['clean']] }});
-                        adminQuill.on('text-change', (d, old, source) => { if (source === 'user') { document.getElementById('admin-raw-html-editor').value = adminQuill.root.innerHTML; checkAllLocks(); } });
-                        document.getElementById('admin-raw-html-editor').addEventListener('input', function() { adminQuill.root.innerHTML = this.value; checkAllLocks(); });
-                    }
-                },
-                async fetchOverrides() {
-                    const res = await fetch(`/api/admin/overrides/${this.domain.domain_name}`);
-                    if(res.ok) this.userOverrides = await res.json();
-                },
-                loadAdminEditor(email, directHtml = null, isDisabled = false) {
-                    if(!email || !email.includes('@')) { notify("Please enter a valid email address.", "error"); return; }
-                    this.editingUserEmail = email; 
-                    
-                    if (directHtml !== null) { 
-                        document.getElementById('admin-raw-html-editor').value = directHtml;
-                        adminQuill.root.innerHTML = directHtml; 
-                        this.editingUserDisabled = isDisabled;
-                    } else {
-                        const existingUser = this.userOverrides.find(u => u.user_email === email);
-                        const content = existingUser ? existingUser.html_content : '';
-                        document.getElementById('admin-raw-html-editor').value = content;
-                        adminQuill.root.innerHTML = content;
-                        this.editingUserDisabled = existingUser ? existingUser.is_disabled : false;
-                    }
-                    checkAllLocks();
-                },
-                async saveAdminOverride() {
-                    const finalHtml = document.getElementById('admin-raw-html-editor').value;
-                    const res = await fetch('/api/admin/overrides', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ user_email: this.editingUserEmail, html_content: finalHtml, is_disabled: this.editingUserDisabled }) });
-                    if(res.ok) { notify(`Saved configuration for ${this.editingUserEmail}`); this.editingUserEmail = ''; this.fetchOverrides(); }
-                }
-            }
-        }
-
-        window.addEventListener('submit-new-domain', async (e) => {
-            const res = await fetch('/domains/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domain_name: e.detail, is_active: true }) });
-            if (res.ok) { notify("Domain registered!"); window.dispatchEvent(new CustomEvent('domain-updated')); } else notify("Failed.", "error");
-        });
-        window.addEventListener('save-domain-settings', async (e) => {
-            const res = await fetch(`/domains/${e.detail.domain.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_active: e.detail.domain.is_active, allow_overrides: e.detail.allowOverrides, inject_on_replies: e.detail.injectOnReplies, trim_whitespace: e.detail.trimWhitespace, strip_device_signatures: e.detail.stripDeviceSignatures, template_html: document.getElementById('domain-raw-html-editor').value }) });
-            if (res.ok) { notify("Settings saved!"); window.dispatchEvent(new CustomEvent('domain-updated')); }
-        });
-        
-        window.addEventListener('confirm-action', async (e) => {
-            const { domain, action, targetId } = e.detail;
-            if (action === 'toggle') {
-                const res = await fetch(`/domains/${domain.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_active: !domain.is_active, allow_overrides: domain.allow_overrides, inject_on_replies: domain.inject_on_replies, trim_whitespace: domain.trim_whitespace, strip_device_signatures: domain.strip_device_signatures, template_html: domain.template_html }) });
-                if (res.ok) { notify("Status updated."); window.dispatchEvent(new CustomEvent('domain-updated')); window.location.reload(); }
-            } else if (action === 'delete') {
-                const res = await fetch(`/domains/${domain.id}`, { method: 'DELETE' });
-                if (res.ok) { notify("Domain deleted."); window.dispatchEvent(new CustomEvent('domain-updated')); window.location.reload(); }
-            } else if (action === 'clear-user') {
-                const res = await fetch('/api/my-signature', { method: 'DELETE' });
-                if(res.ok) {
-                    document.getElementById('raw-html-editor').value = '';
-                    quill.root.innerHTML = ''; 
-                    checkAllLocks();
-                    notify("Signature cleared and removed from database!");
-                } else { notify("Failed to clear signature.", "error"); }
-            } else if (action === 'clear-admin') {
-                const res = await fetch(`/api/admin/overrides/${targetId}`, { method: 'DELETE' });
-                if(res.ok) { notify("User override deleted."); window.dispatchEvent(new CustomEvent('refresh-admin-overrides')); }
-            }
-        });
-    </script>
+    <!-- CONFIRMATION MODAL -->
+    <div x-data="confirmModal()" @open-confirm.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[80] overflow-y-auto">
+        <div class="flex items-center justify-center min-h-screen px-4">
+            <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
+            <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-xl border border-gray-700 sm:max-w-lg w-full transform transition-all">
+                <div class="px-6 pt-6 pb-4 sm:flex sm:items-start">
+                    <div class="mx-auto flex-shrink-0 flex items-center justify-center h-12 w-12 rounded-full sm:mx-0 sm:h-10 sm:w-10" :class="destructive ? 'bg-red-900' : 'bg-yellow-900'">
+                        <svg class="h-6 w-6" :class="destructive ? 'text-red-400' : 'text-yellow-400'" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                    </div>
+                    <div class="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left">
+                        <h3 class="text-lg font-medium text-white" x-text="title"></h3>
+                        <p class="text-sm text-gray-300 mt-2" x-text="message"></p>
+                    </div>
+                </div>
+                <div class="bg-gray-800/50 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
+                    <button type="button" @click="$dispatch('confirm-action', {domain: domain, action: action, targetId: targetId}); show = false;" class="ml-3 px-4 py-2 text-white rounded text-sm font-medium" :class="destructive ? 'bg-red-600 hover:bg-red-700' : 'bg-yellow-600 hover:bg-yellow-700'">Confirm</button>
+                    <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium">Cancel</button>
+                </div>
+            </div>
+        </div>
+    </div>
 </body>
 </html>

@@ -1,0 +1,18 @@
+# Copy to /opt/mailcow-dockerized/data/conf/rspamd/local.d/opensigweave.conf
+# AND include it from /opt/mailcow-dockerized/data/conf/rspamd/rspamd.conf.local:
+#   .include "$LOCAL_CONFDIR/local.d/opensigweave.conf"
+# (Or paste the opensigweave { ... } block directly inside rspamd.conf.local.)
+#
+# Option A: Read values from Rspamd container environment variables (recommended for Docker):
+#   OPENSIGWEAVE_API_URL=http://opensigweave:8085/api/signature
+#   OPENSIGWEAVE_API_KEY=your_super_secret_rspamd_key
+#
+# Option B: Specify literal values directly inside this file (keep chmod 640 owned by root:messagebus).
+
+opensigweave {
+    api_url = "{= env.OPENSIGWEAVE_API_URL|default('https://signature.yourdomain.com/api/signature') =}";
+    api_key = "{= env.OPENSIGWEAVE_API_KEY|default('your_super_secret_rspamd_key') =}";
+    timeout = 3.0;
+    max_message_size = 15728640; # 15 MB
+    cache_ttl = 30; # seconds (0 disables per-worker cache)
+}

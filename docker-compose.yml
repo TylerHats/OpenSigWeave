@@ -1,0 +1,26 @@
+services:
+  opensigweave:
+    image: tylerhats/opensigweave:latest
+    # Uncomment to build locally from source instead of pulling Docker Hub image:
+    # build: .
+    container_name: opensigweave
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      BRANDING_DIR: /app/branding
+    ports:
+      - "127.0.0.1:8085:8085"
+    volumes:
+      - ./data:/data
+      - ./branding:/app/branding:ro
+    # Optional: Attach to Mailcow's Docker network so Rspamd can reach
+    # http://opensigweave:8085/api/signature directly without public exposure.
+    # networks:
+    #   - default
+    #   - mailcowdockerized_mailcow-network
+
+# networks:
+#   mailcowdockerized_mailcow-network:
+#     external: true

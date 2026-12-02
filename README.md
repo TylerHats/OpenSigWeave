@@ -1,176 +1,241 @@
 # OpenSigWeave
 
-OpenSigWeave is a centralized, self-hosted email signature manager designed to bridge the gap between **Authentik** (Identity Management) and **Rspamd / Mailcow** (Mail Filtering). 
+<div align="center">
+  <img src="docs/logo.png" alt="OpenSigWeave Logo" width="170" />
 
-Instead of forcing users to configure signatures in their individual mail clients (Outlook, Apple Mail, mobile devices, etc.), OpenSigWeave injects rich HTML signatures at the gateway level. It dynamically pulls live user attributes (Phone, Title, Name) from Authentik and appends them to outgoing emails seamlessly.
+  <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
-## ✨ Key Features
-* **Gateway-Level Injection:** Signatures are applied by the mail server, meaning they work identically across all devices and email clients.
-* **Authentik SSO Integration:** Login is gated strictly via Authentik OIDC. Live attributes (name, phone number, email, title and domain) are polled instantly during mail transit.
-* **Rich Visual Editor:** A custom UI built with Tailwind CSS, Alpine.js, and Quill.js allows users and admins to design signatures visually or via raw HTML.
-* **Advanced HTML Import:** Sanitize and import complex layouts from external generators with an intelligent visual editor lock that protects table-based signatures from accidental formatting loss.
-* **Domain-Level Master Templates:** Enforce a corporate signature standard across an entire domain.
-* **User Overrides:** Allow specific users to customize their signatures, or administratively lock them out.
-* **Intelligent Reply-Chain Detection:** An experimental Lua engine detects when an email is a reply and cleanly injects the signature *above* the quoted history.
-* **Whitespace Normalization (The "Peeler"):** Aggressively strips rogue HTML spaces, empty paragraphs, and quoted-printable soft-breaks from user emails to ensure perfectly crisp spacing around injected signatures.
-* **Plain Text Conversion:** Automatically intercepts flat `text/plain` emails and upgrades them to `multipart/alternative` containers so rich HTML signatures can be injected.
-* **Mobile Signature Assassin:** Automatically detects and strips default mobile sign-offs (e.g., "Sent from my iPhone" or "Get Outlook for iOS") before applying the professional corporate signature.
-* **The "Kill Switch":** Easily disable signatures entirely for specific service accounts (e.g., `noreply@` or `billing@`).
-* **Branding:** Easy white label branding options for logo, title and title color via simple, persistent files.
-* **Deliverability Safe:** By design, **OpenSigWeave** is entirely SPF, DMARC and DKIM safe, so it will never affect your email deliverability.
-
----
-## 📸 UI Images
-
-<table width="100%">
-  <tr>
-    <td align="center">
-      <b>User UI</b><br>
-      <img src="https://hatsthings.com/OpenSigWeave/UserUI.png" alt="User UI">
-    </td>
-    <td align="center">
-      <b>Admin UI</b><br>
-      <img src="https://hatsthings.com/OpenSigWeave/AdminUI.png" alt="Admin UI">
-    </td>
-  </tr>
-</table>
-
-<table width="100%">
-  <tr>
-    <td align="center">
-      <b>Advanced HTML Import</b><br>
-      <img src="https://hatsthings.com/OpenSigWeave/AdvancedHTMLImport.png" alt="Advanced HTML Import">
-    </td>
-    <td align="center">
-      <b>Domain Settings</b><br>
-      <img src="https://hatsthings.com/OpenSigWeave/DomainSettingsUI.png" alt="Domain Settings UI">
-    </td>
-    <td align="center">
-      <b>User Overrides</b><br>
-      <img src="https://hatsthings.com/OpenSigWeave/UserOverridesUI.png" alt="User Overrides UI">
-    </td>
-  </tr>
-</table>
+  <p>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Release-v3.0.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.0.0" /></a>
+    <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
+    <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
+    <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0" /></a>
+  </p>
+</div>
 
 ---
 
-## 📧 Supported Mail Clients (Reply Injection)
-New, outbound emails are universally supported across all clients. 
+## Overview
 
-However, because there is no universal web standard for how email clients format reply chains, OpenSigWeave's **Experimental Reply Injection** uses specific Regex patterns to find the exact HTML line where the "quoted history" begins. 
+**OpenSigWeave** bridges **Authentik** (Identity Management) and **Rspamd / Mailcow** (Mail Filtering) so every outgoing email gets a consistent, centrally managed HTML and plain-text signature at the mail gateway—across Outlook, Apple Mail, Thunderbird, webmail, and mobile clients without touching individual client settings.
 
-The Lua engine officially supports injecting signatures cleanly into replies sent from the following clients:
-* **Thunderbird:** Desktop and Mobile.
-* **Self-Hosted Webmail:** Horde, Roundcube, SOGo (Mailcow default), and Nextcloud Mail.
-The Lua engine also theoretically supports injecting signatures into replies sent from these clients, but has not been verified:
-* **Microsoft Outlook:** Classic Desktop, New Desktop, OWA (Web), and iOS/Android Mobile Apps.
-* **Apple Mail:** iOS, iPadOS, and macOS native mail apps.
-* **Gmail:** Web, iOS, and Android Mobile Apps.
-* **Yahoo Mail & Open-Xchange:** Web clients.
-
-*Note: If a user sends a reply from an unrecognized client, the Lua engine acts defensively. It will safely abort the inline injection and append the signature to the absolute bottom of the email rather than risk placing it in the middle of a sentence.*
+Instead of hardcoding employee phone numbers or job titles across devices, OpenSigWeave compiles signatures dynamically during mail transit using live Authentik profile attributes, enforces domain policies and legal footers centrally, and leaves SPF, DKIM, and DMARC signing intact.
 
 ---
 
-## 💡 Usage Tips
-* **External Builders:** For the best results with multi-column layouts, it's recommended to design your signature in an online generator and use the Sanitize & Import feature.
-* **Variable Injection:** When using external builders, simply type {{ first_name }}, {{ title }}, etc., directly into their form fields. When you import the HTML into OpenSigWeave, these will become dynamic placeholders.
-* **Table Support:** If you paste a table into the "Advanced HTML" editor, the Visual Editor will lock to protect your layout. To return to the Visual Editor, you must clear the signature or remove the `<table>` tags.
+## 🛠️ High-Level Architecture
+
+```mermaid
+flowchart LR
+    User["Mail Client (Desktop / Mobile / Webmail)"] -->|Authenticated Outbound SMTP| Mailcow["Mailcow / Rspamd Prefilter"]
+    Mailcow -->|"GET /api/signature/{email}?is_reply=..."| App["OpenSigWeave (FastAPI)"]
+    App <-->|OIDC SSO & Cached User Attributes| Authentik["Authentik Identity Provider"]
+    App <-->|Policies, Overrides, Footers, Assets| DB["SQLite (WAL Mode)"]
+    App -->|Rendered HTML + Plain Text| Mailcow
+    Mailcow -->|"MIME Inject & DKIM Sign"| Recipient["Recipient Inbox"]
+```
 
 ---
 
-## 🚀 1. Deploying the Web App
+## ✨ Key Capabilities
 
-OpenSigWeave is a FastAPI application that utilizes an SQLite database. 
+| Area | Capabilities |
+| :--- | :--- |
+| **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers & attachments), flat `text/plain` → `multipart/alternative` upgrades, flat `text/html` injection, S/MIME & PGP skipping, inline reply placement, mobile sign-off stripping, and whitespace normalization. |
+| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
+| **Domain Governance & Footers** | Per-domain **Domain-Wide Footers** appended below signatures (or standalone) that honor user kill switches; strict `allow_overrides` enforcement (`set_by_admin` overrides remain supported); per-user kill switches for service accounts (`noreply@`, `billing@`). |
+| **Security Hardening** | Full RBAC on all admin/domain/override routes, CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews (HTML/Plain Text, Light/Dark, Desktop/Mobile), strict CSP with self-hosted Quill 2 & Alpine.js, `SECRET_KEY` enforcement, constant-time `X-Engine-Key` checks, and verified Authentik TLS. |
+| **Operations & Diagnostics** | **Test Lookup (Dry Run)** simulator, **Hosted Image Assets** uploader (PNG/JPEG/GIF/WebP via clean HTTPS URLs instead of base64), **Template Revision History** with one-click rollback, **Audit Log**, `/healthz` endpoint, and automatic SQLite schema migrations. |
+
+---
+
+## 📧 Supported Mail Clients (Inline Reply Injection)
+
+New outbound messages are supported across **all** mail clients. When **Enable Experimental Reply Injection** is active on a domain, the Lua engine detects reply chain markers and injects signatures above quoted history for:
+
+* **Verified Clients:** Thunderbird (Desktop & Mobile), SOGo (Mailcow default), Roundcube, Horde, and Nextcloud Mail.
+* **Pattern Supported (Best-Effort):** Microsoft Outlook (Classic, New, OWA, iOS/Android), Apple Mail (macOS, iOS, iPadOS), Gmail (Web & Mobile), Yahoo Mail, and Open-Xchange.
+* *Fallback Safety:* Replies from unrecognized formats skip inline splitting and append cleanly at the bottom of the email body.
+
+---
+
+## 🚀 1. Deploying OpenSigWeave
 
 ### Prerequisites
-* Python 3.10+
-* An active Authentik deployment
-* An active Rspamd/Mailcow deployment
-* A Reverse Proxy (Nginx, Traefik, Caddy, etc.) for SSL termination
 
-### Installation
-1. Clone the repository to your application server.
-   ```bash
-   git clone https://Github.com/TylerHats/OpenSigWeave.git
-   cd opensigweave
-   ```
-2. Create and activate a Python virtual environment.
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   ```
-3. Install the required Python modules.
-   ```bash
-   pip install -r requirements.txt
-   ```
-4. Prepare your environment variables.
-   ```bash
-   cp .env.example .env
-   nano .env
-   ```
-5. Prepare your branding (Optional).
-   ```bash
-   cp branding/logo.example.png branding/logo.png
-   cp branding/settings.example.json branding/settings.json
-   ```
-6. Start the application to verify it works. (See Step 7 for running as a permanent service).
-   ```bash
-   uvicorn main:app --host 0.0.0.0 --port 8085
-   ```
+* An active **Authentik** instance (OIDC Application + read-only Service Account API token)
+* An active **Rspamd / Mailcow** deployment
+* A Reverse Proxy (**Nginx**, **Caddy**, **Traefik**, etc.) terminating HTTPS
+* **Docker** (multi-arch `linux/amd64` & `linux/arm64` images) **or** Python 3.10+ for bare-metal / LXC systemd installs
 
-### Running as a Systemd Service (Recommended)
-To keep OpenSigWeave running permanently and ensure it starts automatically on server reboots, create a systemd service.
+---
 
-1. Create a new service file:
+### Option 1: Docker Hub (`docker run`)
+
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.0.0`).
+
+1. **Generate required secrets and create `.env`:**
    ```bash
-   sudo nano /etc/systemd/system/opensigweave.service
+   curl -fsSL https://raw.githubusercontent.com/TylerHats/OpenSigWeave/main/.env.example -o .env
+   chmod 600 .env
+   python3 -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48)); print('ENGINE_API_KEY=' + secrets.token_urlsafe(48))"
+   ```
+   Edit `.env` with your `APP_BASE_URL`, Authentik URL/slug/credentials, and the generated keys.
+
+2. **Start the container:**
+   ```bash
+   mkdir -p data/assets branding
+   docker run -d \
+     --name opensigweave \
+     --restart unless-stopped \
+     -p 127.0.0.1:8085:8085 \
+     --env-file .env \
+     -e DATA_DIR=/data \
+     -e BRANDING_DIR=/app/branding \
+     -v "$(pwd)/data:/data" \
+     -v "$(pwd)/branding:/app/branding:ro" \
+     tylerhats/opensigweave:latest
    ```
 
-2. Paste the following configuration. *(Note: Adjust the `WorkingDirectory` and `Environment` paths if you cloned the repository to a location other than `/etc/OpenSigWeave`).*
+3. **Verify health:**
+   ```bash
+   curl -fsS http://127.0.0.1:8085/healthz
+   ```
 
+---
+
+### Option 2: Docker Compose (Recommended)
+
+1. **Prepare project directory, `.env`, and optional white-label branding:**
+   ```bash
+   mkdir -p opensigweave/data/assets opensigweave/branding && cd opensigweave
+   curl -fsSL https://raw.githubusercontent.com/TylerHats/OpenSigWeave/main/docker-compose.yml -o docker-compose.yml
+   curl -fsSL https://raw.githubusercontent.com/TylerHats/OpenSigWeave/main/.env.example -o .env
+   chmod 600 .env
+   ```
+   *(Optional)* Copy `logo.png`, `favicon.ico`, and `settings.json` into `branding/` (examples are in [`branding/`](branding/)).
+
+2. **Use [`docker-compose.yml`](docker-compose.yml):**
+   ```yaml
+   services:
+     opensigweave:
+       image: tylerhats/opensigweave:latest
+       container_name: opensigweave
+       restart: unless-stopped
+       env_file:
+         - .env
+       environment:
+         DATA_DIR: /data
+         BRANDING_DIR: /app/branding
+       ports:
+         - "127.0.0.1:8085:8085"
+       volumes:
+         - ./data:/data
+         - ./branding:/app/branding:ro
+       # Optional: Connect to Mailcow's internal Docker network so Rspamd talks
+       # directly to http://opensigweave:8085/api/signature without public exposure:
+       # networks:
+       #   - default
+       #   - mailcowdockerized_mailcow-network
+
+   # networks:
+   #   mailcowdockerized_mailcow-network:
+   #     external: true
+   ```
+   *(To build locally from a cloned GitHub checkout instead of pulling from Docker Hub, swap `image:` for `build: .`.)*
+
+3. **Launch and verify:**
+   ```bash
+   docker compose pull && docker compose up -d
+   curl -fsS http://127.0.0.1:8085/healthz
+   ```
+
+---
+
+### Option 3: GitHub Source & Hardened Systemd (Linux / LXC)
+
+1. **Create a dedicated service user and data directory:**
+   ```bash
+   sudo useradd --system --home-dir /var/lib/opensigweave --shell /usr/sbin/nologin opensigweave
+   sudo mkdir -p /var/lib/opensigweave/assets
+   sudo chown -R opensigweave:opensigweave /var/lib/opensigweave
+   ```
+
+2. **Clone the repository and install dependencies:**
+   ```bash
+   sudo git clone https://github.com/TylerHats/OpenSigWeave.git /opt/OpenSigWeave
+   cd /opt/OpenSigWeave
+   sudo python3 -m venv venv
+   sudo venv/bin/pip install -r requirements.txt
+   ```
+
+3. **Configure `.env` and optional branding:**
+   ```bash
+   sudo cp .env.example .env
+   sudo chown root:opensigweave .env
+   sudo chmod 640 .env
+   sudo nano .env
+
+   # Optional branding files
+   sudo cp branding/logo.png.example branding/logo.png
+   sudo cp branding/favicon.ico.example branding/favicon.ico
+   sudo cp branding/settings.json.example branding/settings.json
+   ```
+
+4. **Create `/etc/systemd/system/opensigweave.service`:**
    ```ini
    [Unit]
    Description=OpenSigWeave FastAPI Backend
    After=network.target
 
    [Service]
-   User=root
-   Group=root
-   WorkingDirectory=/etc/OpenSigWeave
-   Environment="PATH=/etc/OpenSigWeave/venv/bin"
-   # The proxy-headers flag ensures IPs are read correctly behind a reverse proxy
-   ExecStart=/etc/OpenSigWeave/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8085 --proxy-headers --forwarded-allow-ips="*"
+   User=opensigweave
+   Group=opensigweave
+   WorkingDirectory=/opt/OpenSigWeave
+   EnvironmentFile=/opt/OpenSigWeave/.env
+   Environment="DATA_DIR=/var/lib/opensigweave"
+   Environment="PATH=/opt/OpenSigWeave/venv/bin"
+   ExecStart=/opt/OpenSigWeave/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8085 --proxy-headers --forwarded-allow-ips="127.0.0.1"
    Restart=always
    RestartSec=3
+
+   NoNewPrivileges=true
+   PrivateTmp=true
+   ProtectSystem=strict
+   ProtectHome=true
+   ReadWritePaths=/var/lib/opensigweave
 
    [Install]
    WantedBy=multi-user.target
    ```
 
-3. Enable and start the service:
+5. **Start the service:**
    ```bash
    sudo systemctl daemon-reload
-   sudo systemctl enable opensigweave
-   sudo systemctl start opensigweave
+   sudo systemctl enable --now opensigweave
+   curl -fsS http://127.0.0.1:8085/healthz
    ```
 
-### Reverse Proxy & SSL Configuration
-OpenSigWeave does not handle SSL termination natively. It runs as a plain HTTP FastAPI application and **must** be placed behind a reverse proxy to secure the SSO callbacks and administrative sessions via HTTPS.
+---
 
-Here is a standard configuration example for **Nginx**:
+### Reverse Proxy Configuration (Nginx Example)
+
+OpenSigWeave runs over HTTP locally and expects TLS termination at your reverse proxy (`SESSION_HTTPS_ONLY=true` by default):
 
 ```nginx
 server {
-    listen 443 ssl;
+    listen 443 ssl http2;
     server_name signature.yourdomain.com;
 
-    # SSL Certificates (Managed by Certbot, etc.)
     ssl_certificate /etc/letsencrypt/live/signature.yourdomain.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/signature.yourdomain.com/privkey.pem;
 
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
     location / {
-        proxy_pass [http://127.0.0.1:8085](http://127.0.0.1:8085);
+        proxy_pass http://127.0.0.1:8085;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -179,57 +244,97 @@ server {
 }
 ```
 
-### Authentik Setup
-You will need two configurations in Authentik:
-1. **OIDC Provider:** Create a standard OIDC Application/Provider for user logins. Ensure the scopes include `openid`, `email`, and `profile`.
-2. **Service Account API Token:** Create an App Token (Intent: **API Token**) bound to an administrative account. This is required for the Rspamd engine to query user attributes securely in the background.
-
-**Note on SSO Compatibility:** OpenSigWeave was built and tested specifically for **Authentik** and **Mailcow**. While the OIDC web login is standard and adaptable, the backend signature engine strictly relies on Authentik's REST API (`/api/v3/core/users/`) to poll live user attributes during mail transit. Adapting this for Authelia, Keycloak, or Entra ID will require modifying the API request logic inside the `get_rspamd_signature` route in `main.py`.
+> **Tip:** If Rspamd communicates with OpenSigWeave over an internal Docker network or localhost, block public traffic to `/api/signature/` at the proxy (`location ^~ /api/signature/ { return 404; }`).
 
 ---
 
-## 🛠️ 2. Deploying the Rspamd Lua Engine (Mailcow)
+## 🔐 2. Authentik Setup
 
-The web app is only half the puzzle. To actually inject signatures, you must deploy the provided Lua script into your Mailcow/Rspamd instance.
+1. **OIDC Provider & Application:**
+   * Create an OAuth2/OpenID Provider + Application in Authentik matching `AUTHENTIK_SLUG`.
+   * Set the Redirect URI to `https://signature.yourdomain.com/auth`.
+   * Enable scopes `openid`, `email`, `profile` (plus `attributes` if exposed in OIDC claims).
+   * Assign portal users to `signature-users` and administrators to `signature-admins` (overridable via `USER_GROUP` / `ADMIN_GROUP`).
 
-1. **Copy the Script:**
-   Transfer the `opensigweave.lua` script from this repository into your Mailcow server's custom Lua directory:
-   ```text
-   /opt/mailcow-dockerized/data/conf/rspamd/lua/opensigweave.lua
-   ```
+2. **Least-Privilege API Service Account:**
+   * Create a dedicated **Service Account** user in Authentik (avoid binding full superuser accounts).
+   * Grant read-only user lookup permissions (`authentik_core.view_user`).
+   * Create an **App Token (Intent: API Token)** and set it as `AUTHENTIK_API_TOKEN` in `.env`.
 
-2. **Configure the Lua Script:**
-   Open the Lua script and update the configuration block at the top with your OpenSigWeave API URL and the `ENGINE_API_KEY` you set in your `.env` file.
+---
 
-3. **Enable the Plugin:**
-   Tell Rspamd to load the new plugin by pointing to the Lua file in your local configuration.
-   Open `/opt/mailcow-dockerized/data/conf/rspamd/rspamd.conf.local` (create it if it doesn't exist) and add:
-   ```hcl
-   lua = "/etc/rspamd/lua/opensigweave.lua";
-   ```
+## 📬 3. Rspamd / Mailcow Lua Engine Setup
 
-4. **Restart Rspamd:**
-   Apply the changes by restarting the Mailcow Rspamd container.
+1. **Copy the Lua plugin into Mailcow:**
    ```bash
-   docker compose restart rspamd-mailcow
+   cp rspamd/opensigweave.lua /opt/mailcow-dockerized/data/conf/rspamd/plugins.d/opensigweave.lua
+   chown messagebus:syslog /opt/mailcow-dockerized/data/conf/rspamd/plugins.d/opensigweave.lua
    ```
 
+2. **Configure `opensigweave.conf` (no secrets inside `.lua`):**
+   Copy [`rspamd/opensigweave.conf.example`](rspamd/opensigweave.conf.example) to `/opt/mailcow-dockerized/data/conf/rspamd/local.d/opensigweave.conf` and include it from `/opt/mailcow-dockerized/data/conf/rspamd/rspamd.conf.local`:
+   ```hcl
+   .include "$LOCAL_CONFDIR/local.d/opensigweave.conf"
+   ```
+   Either set `OPENSIGWEAVE_API_URL` and `OPENSIGWEAVE_API_KEY` as environment variables on `rspamd-mailcow` in Mailcow's `docker-compose.override.yml`, or enter them directly in `local.d/opensigweave.conf` (`chmod 640`, `chown root:messagebus`).
+
+3. **Restart Rspamd and verify initialization:**
+   ```bash
+   cd /opt/mailcow-dockerized
+   docker compose restart rspamd-mailcow
+   docker compose logs --tail 50 rspamd-mailcow | grep -i opensigweave
+   ```
+   Expected log line: `init lua module opensigweave from /etc/rspamd/plugins.d/opensigweave.lua`.
+
 ---
 
-## 🔒 Security Notes
-* OpenSigWeave's API endpoint (`/api/signature/{email}`) exposes employee metadata (Phone, Title, etc.) to successfully compile signatures. 
-* This endpoint is strictly protected by the `X-Engine-Key` header. Ensure your `ENGINE_API_KEY` is a long, cryptographically secure string, and never expose it to frontend clients.
+## ⚙️ Environment Variables Reference
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `SECRET_KEY` | Yes | — | Session cookie signing secret (**must be ≥ 32 chars**; app refuses to start otherwise). |
+| `ENGINE_API_KEY` | Yes | — | Shared secret checked via constant-time `X-Engine-Key` comparison by Rspamd. |
+| `APP_BASE_URL` | Recommended | — | External HTTPS URL (used for OIDC callbacks and hosted asset URLs). |
+| `AUTHENTIK_URL` | Yes | — | Base URL of your Authentik instance (e.g., `https://auth.yourdomain.com`). |
+| `AUTHENTIK_SLUG` | Yes | — | Authentik application slug. |
+| `CLIENT_ID` / `CLIENT_SECRET` | Yes | — | OIDC provider credentials. |
+| `AUTHENTIK_API_TOKEN` | Yes | — | Read-only Authentik Service Account API token. |
+| `DATA_DIR` | No | `.` (`/data` in Docker) | Directory holding `opensigweave.db` and `assets/`. |
+| `BRANDING_DIR` | No | `branding` (`/app/branding`) | Directory containing optional `logo.png`, `favicon.ico`, and `settings.json`. |
+| `AUTHENTIK_CA_BUNDLE` | No | — | Custom CA certificate path for internal Authentik TLS verification. |
+| `AUTHENTIK_CACHE_TTL` | No | `300` | Seconds to cache Authentik user lookups (with stale fallback on error). |
+| `SESSION_HTTPS_ONLY` | No | `true` | Enforce `Secure` flag on session cookies (`false` only for local HTTP dev). |
+| `SESSION_MAX_AGE` | No | `28800` | Session cookie lifetime in seconds (8 hours default). |
+| `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik group names controlling portal roles. |
 
 ---
 
-## 🪲 Bugs and Feature Requests
-* **Bug reports and Feature Requests** are always welcome! Where possible, patches and new updates will be pushed with responses directly on submitted issues for status, questions, etc.
-* **Pull requests** are also welcome and will be reviewed as soon as possible for *functionality, quality of code, and scope*. If approved, changes will be included in the next update of **OpenSigWeave**.
+## 💡 Template & Editor Guide
+
+* **Built-in Variables:** `{{ first_name }}`, `{{ last_name }}`, `{{ title }}`, `{{ phone }}`, `{{ email }}`, `{{ domain_name }}`
+* **Per-Domain Custom Attributes:** Add mappings in **Admin → Settings & Templates** (e.g. key `department` → Authentik attr `department` or `profile.department`), then use `{{ department }}` (or `{{ attr.department }}`).
+* **Conditional Blocks:** Wrap optional fields or `<tr>` table rows cleanly:
+  ```html
+  {{#if phone}}<p>Phone: {{ phone }}</p>{{/if}}
+  {{#if title}}<p>{{ title }}</p>{{else}}<p>Team Member</p>{{/if}}
+  {{#unless mobile}}<p>Desk contact only</p>{{/unless}}
+  ```
+* **Domain-Wide Footers:** Configure a mandatory disclaimer in each domain's second editor. Footers append below any master or user signature (or render standalone if no main signature exists) and automatically stay off when a user override has the kill switch enabled.
+* **Hosted Images:** Upload logos under **Admin → Image Assets** and insert via **Insert Image** so outgoing messages use reliable HTTPS URLs instead of base64 data URIs.
+
+---
+
+## 🔄 Upgrading from v1.x / v2.0.0 to v3.0.0
+
+1. Back up `opensigweave.db` and `.env`.
+2. Verify `SECRET_KEY` in `.env` is **at least 32 characters** (v3.0.0 removes the insecure fallback key and refuses to boot with weak secrets).
+3. Move `ENGINE_API_KEY` and `API_URL_BASE` out of `opensigweave.lua` into `/opt/mailcow-dockerized/data/conf/rspamd/local.d/opensigweave.conf` (included from `rspamd.conf.local`).
+4. Start v3.0.0 — `migrations.py` automatically applies versioned SQLite schema upgrades (`footer_enabled`, `footer_html`, `custom_attributes_json`, `set_by_admin`, lowercase normalization) without data loss.
 
 ---
 
 ## 🙏 Acknowledgments & Licensing
 
-OpenSigWeave's Rspamd injection engine (`opensigweave.lua`) heavily relies on the MIME-rebuild array logic originally developed by the **Mailcow** team for their internal `MOO_FOOTER` module. 
+OpenSigWeave's Rspamd injection engine (`opensigweave.lua`) was originally inspired by the MIME handling approach in **Mailcow**'s `MOO_FOOTER` module.
 
-A massive thank you to Mailcow / Servercow for their hard work. In compliance with their original work and to give back to the community, this entire project is proudly open-sourced under the **GNU GPL v3.0** license.
+Released under the **GNU GPL v3.0** license — see [LICENSE](LICENSE).

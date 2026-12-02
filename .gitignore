@@ -1,8 +1,14 @@
 venv/
+.venv/
+.pytest_cache/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 .env
 __pycache__/
+assets/
+data/
 branding/logo.png
 branding/favicon.ico
 branding/settings.json
