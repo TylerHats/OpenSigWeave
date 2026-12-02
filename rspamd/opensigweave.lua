@@ -33,6 +33,10 @@ local html_splitters = {
     '<br[^>]*>[%s\r\n]*<br[^>]*>[%s\r\n]*<br[^>]*>[^<]*On .- wrote:',
     '<br[^>]*>[%s\r\n]*<br[^>]*>[^<]*On .- wrote:',
     '<br[^>]*>[%s\r\n]*[^<]*On .- wrote:',
+    '<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>[%s\r\n]*<[pP][^>]*>[%s\r\n]*On .- wrote:',
+    '<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>[%s\r\n]*<[pP][^>]*>[%s\r\n]*On .- wrote:',
+    '<[pP][^>]*>[%s\r\n]*On .- wrote:',
+    '<[dD][iI][vV][^>]*>[%s\r\n]*On .- wrote:',
     '<p[^>]*>&nbsp;</p>[%s\r\n]*On .- wrote:',
     '<hr[^>]*>[%s\r\n]*<b>From:</b>',
     '<div[^>]*>[%s\r\n]*<hr[^>]*>[%s\r\n]*<b>From:</b>',
@@ -90,17 +94,22 @@ local function clean_trailing_html(html, trim_whitespace)
         html = html:gsub("[%s\r\n]+$", "")
         html = html:gsub("\194\160$", "")
         html = html:gsub("&nbsp;[%s\r\n]*$", "")
+        html = html:gsub("&#160;[%s\r\n]*$", "")
         html = html:gsub("<[bB][rR][^>]*>[%s\r\n]*$", "")
         html = html:gsub("<[bB][rR][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "</div>")
         html = html:gsub("<[bB][rR][^>]*>[%s\r\n]*</[pP]>$", "</p>")
 
         html = html:gsub("<[pP][^>]*>[%s\r\n]*</[pP]>$", "")
         html = html:gsub("<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>$", "")
+        html = html:gsub("<[pP][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[pP]>$", "")
         html = html:gsub("<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>$", "")
+        html = html:gsub("<[pP][^>]*>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*</[pP]>$", "")
 
         html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "")
         html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[dD][iI][vV]>$", "")
+        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[dD][iI][vV]>$", "")
         html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[dD][iI][vV]>$", "")
+        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "")
 
         html = html:gsub("</div>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*$", "</div>")
     until html == prev
@@ -118,11 +127,21 @@ local function clean_trailing_plain(plain, trim_whitespace)
     return plain
 end
 
-local function strip_leading_brs(str)
-    local count
+local function strip_leading_empty_html(str)
+    local prev
     repeat
-        str, count = str:gsub("^[%s\r\n]*<[bB][rR][^>]*>", "")
-    until count == 0
+        prev = str
+        str = str:gsub("^[%s\r\n]+", "")
+        str = str:gsub("^<[bB][rR][^>]*>", "")
+        str = str:gsub("^<[pP][^>]*>[%s\r\n]*</[pP]>", "")
+        str = str:gsub("^<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>", "")
+        str = str:gsub("^<[pP][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[pP]>", "")
+        str = str:gsub("^<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>", "")
+        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*</[dD][iI][vV]>", "")
+        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[dD][iI][vV]>", "")
+        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[dD][iI][vV]>", "")
+        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[dD][iI][vV]>", "")
+    until str == prev
     return str
 end
 
@@ -139,7 +158,7 @@ local function splice_body_logic(decoded_payload, splitters, signature, is_html,
         spliced = spliced:gsub("<[bB][rR]%s*/?>[Gg]et Outlook for [^<]+", "")
     end
 
-    local html_spacer_top = '\n<br clear="all"><br>\n<div style="display:block; clear:both;">\n'
+    local html_spacer_top = '\n<div style="display:block; clear:both; margin-top: 12px;">\n'
     local html_spacer_bottom = '\n</div>\n<br>\n'
 
     if is_reply then
@@ -155,7 +174,7 @@ local function splice_body_logic(decoded_payload, splitters, signature, is_html,
 
             if is_html then
                 before = clean_trailing_html(before, trim_whitespace)
-                after = strip_leading_brs(after)
+                after = trim_whitespace and strip_leading_empty_html(after) or after
                 local clean_sig = trim_whitespace and clean_trailing_html(signature, true):gsub("^[%s\r\n]+", "") or signature
                 spliced = before .. html_spacer_top .. clean_sig .. html_spacer_bottom .. after
             else
@@ -288,7 +307,7 @@ local function decode_payload(raw_payload, encoding)
     if enc:find("base64", 1, true) then
         local dec = rspamd_util.decode_base64(raw_payload)
         if dec then decoded = tostring(dec) end
-    elseif enc:find("quoted%-printable", 1, true) then
+    elseif enc:find("quoted-printable", 1, true) then
         local dec = rspamd_util.decode_qp(raw_payload)
         if dec then decoded = tostring(dec) end
     end
