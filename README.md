@@ -337,4 +337,18 @@ server {
 
 OpenSigWeave's Rspamd injection engine (`opensigweave.lua`) was originally inspired by the MIME handling approach in **Mailcow**'s `MOO_FOOTER` module.
 
+### 🚀 Community Expansion — [VeiglbergTech/OpenSigWeave](https://github.com/VeiglbergTech/OpenSigWeave)
+
+A huge thank you to **Martin Walleitner ([VeiglbergTech](https://github.com/VeiglbergTech))** for building upon OpenSigWeave and taking the original vision so much further in his independently maintained expansion, **[VeiglbergTech/OpenSigWeave](https://github.com/VeiglbergTech/OpenSigWeave)** ([Documentation](https://docs.opensigweave.de)).
+
+While this repository stays focused on being a lightweight, single-container SQLite + Authentik + Mailcow solution, Martin's edition expands the concept into a full enterprise-oriented platform featuring:
+* **PostgreSQL + Alembic Migrations:** Scalable relational backend designed for larger multi-domain deployments.
+* **Expanded Identity & Authentication:** Support for **LDAP / Active Directory**, **Authentik / OIDC**, local administrator sign-in, and per-domain fallback attributes.
+* **Advanced Signature Management:** Signature groups, rotation, scheduled campaigns, centralized sender/domain rules, and inline **CID image embedding**.
+* **Modular, Mail-Server-Agnostic Design:** A decoupled rendering engine built to support adapters beyond Mailcow/Rspamd, along with an encrypted backup and restore suite.
+
+If your environment calls for those expanded capabilities, definitely check out his project — it's been awesome seeing the idea evolve in such a thoughtful, capable direction!
+
+---
+
 Released under the **GNU GPL v3.0** license — see [LICENSE](LICENSE).
