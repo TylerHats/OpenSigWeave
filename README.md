@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/Release-v3.2.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.2.0" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.2.1"><img src="https://img.shields.io/badge/Release-v3.2.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.2.1" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -75,7 +75,7 @@ New outbound messages are supported across **all** mail clients, with automatic 
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.2.0`).
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.2.1`).
 
 1. **Generate required secrets and create `.env`:**
    ```bash
@@ -335,13 +335,14 @@ server {
 
 ---
 
-## 🔄 Upgrading to v3.2.0
+## 🔄 Upgrading to v3.2.1
 
 1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema **v5** (`delegated_access`, `asset_domains`, `app_settings`, `local_profiles`, asset metadata/edit params, and extended indexes) without data loss.
-2. **Local Fallback Profiles (Non-Authentik Delegated Mailboxes):** Delegated/role addresses verified as absent from Authentik automatically show a `Local` badge and **Edit Local Profile** modal even when `allow_overrides` is disabled on the domain. If an address is later created in Authentik, Authentik takes priority and the dormant local profile automatically deactivates. Delegated accounts that exist in Authentik hide the profile edit button to avoid confusion.
-3. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
-4. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
-5. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.2.0` (or `:latest`).
+2. **Quill NBSP Template Normalization (`v3.2.1`):** Rich-text templates saved with HTML non-breaking spaces inside tokens (e.g., `{{&nbsp;first_name&nbsp;}}`) now render cleanly out of the box—existing database templates compile immediately without re-saving, and newly saved templates normalize tokens cleanly.
+3. **Local Fallback Profiles (Non-Authentik Delegated Mailboxes):** Delegated/role addresses verified as absent from Authentik automatically show a `Local` badge and **Edit Local Profile** modal even when `allow_overrides` is disabled on the domain. If an address is later created in Authentik, Authentik takes priority and the dormant local profile automatically deactivates. Delegated accounts that exist in Authentik hide the profile edit button to avoid confusion.
+4. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
+5. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
+6. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.2.1` (or `:latest`).
 
 ---
 

@@ -58,10 +58,10 @@
 
     function getQuillHtml(q) {
         if (!q) return "";
-        if (typeof q.getSemanticHTML === "function") {
-            return q.getSemanticHTML();
-        }
-        return q.root.innerHTML;
+        const html = typeof q.getSemanticHTML === "function" ? q.getSemanticHTML() : q.root.innerHTML;
+        return html.replace(/\{\{[^<>{}]*\}\}/g, (tok) =>
+            tok.replace(/(?:&nbsp;|&#0*160;|&#x0*a0;|\u00a0)/gi, " ")
+        );
     }
 
     function isRawLocked(rawId) {

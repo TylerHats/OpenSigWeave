@@ -9,10 +9,10 @@ from html.parser import HTMLParser
 from typing import Any, Optional, Union
 
 from database import DomainDB, UserOverrideDB
-from security import is_effectively_empty_html, sanitize_signature_html
+from security import TEMPLATE_TOKEN_WS, is_effectively_empty_html, sanitize_signature_html
 
 _TOKEN_RE = re.compile(
-    r"\{\{\s*(?:#(if|unless)\s+((?:attr\.)?[a-zA-Z0-9_]+)|(else)|/(if|unless)|((?:attr\.)?[a-zA-Z0-9_]+))\s*\}\}"
+    rf"\{{\{{{TEMPLATE_TOKEN_WS}*(?:#(if|unless){TEMPLATE_TOKEN_WS}+((?:attr\.)?[a-zA-Z0-9_]+)|(else)|/(if|unless)|((?:attr\.)?[a-zA-Z0-9_]+)){TEMPLATE_TOKEN_WS}*\}}\}}"
 )
 
 

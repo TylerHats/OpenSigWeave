@@ -2268,3 +2268,143 @@ def test_local_fallback_profiles_and_authentik_auto_deactivation(tmp_path: Path)
             json={"email": "outage@local.example", "bypass_cache": True},
         ).json()
         assert dry_err["profile_source"] == "unavailable"
+
+
+def test_quill_nbsp_template_tokens_sanitize_render_and_dry_run(tmp_path: Path) -> None:
+    # 1. sanitize_signature_html normalizes &nbsp; / &#160; / &#xA0; inside {{ ... }} tokens
+    # while protecting attributes and table block directives.
+    raw_quill = (
+        '<p>Best&nbsp;Regards,</p>'
+        '<p><a href="mailto:{{&nbsp;email&nbsp;}}">{{&nbsp;first_name&nbsp;}}&nbsp;{{&#160;last_name&#160;}}</a></p>'
+        '<p>{{&#xA0;title&#xa0;}}</p>'
+        '<p>{{&nbsp;#if&nbsp;phone&nbsp;}}{{&nbsp;phone&nbsp;}}{{&nbsp;else&nbsp;}}No phone{{&nbsp;/if&nbsp;}}</p>'
+        '<table>{{&nbsp;#if&nbsp;phone&nbsp;}}<tr><td>{{&nbsp;phone&nbsp;}}</td></tr>{{&nbsp;/if&nbsp;}}</table>'
+    )
+    sanitized = sanitize_signature_html(raw_quill, preserve_templates=True)
+    assert "{{ first_name }}" in sanitized
+    assert "{{ last_name }}" in sanitized
+    assert "{{ title }}" in sanitized
+    assert 'href="mailto:{{ email }}"' in sanitized
+    assert "{{ #if phone }}" in sanitized
+    assert "{{ else }}" in sanitized
+    assert "{{ /if }}" in sanitized
+    assert "{{ phone }}" in sanitized
+    assert "<table>" in sanitized
+    assert "Best&nbsp;Regards," in sanitized or "Best Regards," in sanitized
+    assert "{{&nbsp;" not in sanitized
+    assert "&#160;" not in sanitized
+    assert "&#xA0;" not in sanitized
+
+    # 2. render_template directly compiles un-normalized raw &nbsp; / &#160; / &#xA0; tokens
+    raw_unnormalized = (
+        "<p><strong>{{&nbsp;first_name&nbsp;}}&nbsp;{{&#160;last_name&#160;}}</strong></p>"
+        "<p>{{&#xA0;title&#xa0;}}&nbsp;|&nbsp;{{&nbsp;domain_name&nbsp;}}</p>"
+        "{{&nbsp;#if&nbsp;phone&nbsp;}}<p>{{&nbsp;phone&nbsp;}}</p>{{&nbsp;else&nbsp;}}<p>No phone</p>{{&nbsp;/if&nbsp;}}"
+        "{{&nbsp;#unless&nbsp;phone&nbsp;}}<p>Email only</p>{{&nbsp;/unless&nbsp;}}"
+    )
+    rendered_direct = render_template(
+        raw_unnormalized,
+        {
+            "first_name": "Taina",
+            "last_name": "Smith",
+            "title": "Photographer",
+            "domain_name": "quill.example",
+            "phone": "",
+        },
+    )
+    assert "Taina" in rendered_direct
+    assert "Smith" in rendered_direct
+    assert "Photographer" in rendered_direct
+    assert "quill.example" in rendered_direct
+    assert "No phone" in rendered_direct
+    assert "Email only" in rendered_direct
+    assert "{{" not in rendered_direct and "}}" not in rendered_direct
+
+    # 3. End-to-end: pre-existing DB row with Quill &nbsp; tokens works cleanly on dry-run and gateway API
+    def ak_not_found_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"results": []})
+
+    settings = build_test_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        app.state.authentik_client._client = httpx.AsyncClient(transport=httpx.MockTransport(ak_not_found_handler))
+        admin_csrf = set_auth_session(client, email="global@example.com", is_admin=True, is_user=True)
+
+        dom = client.post("/domains/", headers={"X-CSRF-Token": admin_csrf}, json={"domain_name": "quill.example"}).json()
+        assert (
+            client.put(
+                f"/domains/{dom['id']}",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "is_active": True,
+                    "allow_overrides": True,
+                    "inject_on_replies": True,
+                    "trim_whitespace": True,
+                    "strip_device_signatures": False,
+                    "template_html": "<p>Initial</p>",
+                },
+            ).status_code
+            == 200
+        )
+
+        # Simulate an existing pre-v3.2.1 DB template saved verbatim from Quill with &nbsp; inside tokens
+        quill_db_template = (
+            "<p>Best&nbsp;Regards,</p><p></p>"
+            "<p><strong>{{&nbsp;first_name&nbsp;}}&nbsp;{{&nbsp;last_name&nbsp;}}</strong></p>"
+            "<p>{{&nbsp;title&nbsp;}}&nbsp;|&nbsp;{{&nbsp;domain_name&nbsp;}}</p>"
+        )
+        conn = sqlite3.connect(str(settings.data_dir / "opensigweave.db"))
+        try:
+            conn.execute("UPDATE domains SET template_html = ? WHERE id = ?", (quill_db_template, dom["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+        dry_initial = client.post(
+            "/api/admin/dry-run",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={"email": "taina@quill.example", "bypass_cache": True},
+        )
+        assert dry_initial.status_code == 200
+        dry_data = dry_initial.json()
+        assert dry_data["profile_source"] == "local"
+        assert dry_data["authentik_status"] == "not_found"
+        assert dry_data["resolved_variables"]["first_name"] == "Taina"
+        assert dry_data["resolved_variables"]["domain_name"] == "quill.example"
+        assert "Taina" in dry_data["html"]
+        assert "quill.example" in dry_data["html"]
+        assert "{{" not in dry_data["html"] and "}}" not in dry_data["html"]
+        assert "Taina" in dry_data["text"]
+        assert "quill.example" in dry_data["text"]
+        assert "{{" not in dry_data["text"] and "}}" not in dry_data["text"]
+
+        gw_res = client.get("/api/signature/taina@quill.example", headers={"X-Engine-Key": TEST_ENGINE_KEY})
+        assert gw_res.status_code == 200
+        gw_data = gw_res.json()
+        assert "Taina" in gw_data["html"]
+        assert "quill.example" in gw_data["html"]
+        assert "{{" not in gw_data["html"] and "}}" not in gw_data["html"]
+
+        # Save local fallback profile and verify all four fields render cleanly in dry-run
+        save_local = client.put(
+            "/api/local-profile",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={
+                "target_email": "taina@quill.example",
+                "first_name": "Taina",
+                "last_name": "Smith",
+                "title": "Photographer",
+            },
+        )
+        assert save_local.status_code == 200
+
+        dry_saved = client.post(
+            "/api/admin/dry-run",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={"email": "taina@quill.example", "bypass_cache": True},
+        ).json()
+        for expected in ("Taina", "Smith", "Photographer", "quill.example"):
+            assert expected in dry_saved["html"]
+            assert expected in dry_saved["text"]
+        assert "{{" not in dry_saved["html"] and "}}" not in dry_saved["html"]

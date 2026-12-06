@@ -129,11 +129,13 @@ RESERVED_TEMPLATE_KEYS: set[str] = {
 _BODY_EXTRACT_RE = re.compile(r"<body[^>]*>(.*?)</body>", re.IGNORECASE | re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _OPEN_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
+TEMPLATE_TOKEN_WS = r"(?:\s|&[nN][bB][sS][pP];|&#0*160;|&#[xX]0*[aA]0;)"
+_TEMPLATE_TOKEN_WS_ENTITY_RE = re.compile(r"(?:&[nN][bB][sS][pP];|&#0*160;|&#[xX]0*[aA]0;|\u00a0)")
 _TEMPLATE_TOKEN_RE = re.compile(
-    r"\{\{\s*(?:#(?:if|unless)\s+(?:attr\.)?[a-zA-Z0-9_]+|else|/(?:if|unless)|(?:attr\.)?[a-zA-Z0-9_]+)\s*\}\}"
+    rf"\{{\{{{TEMPLATE_TOKEN_WS}*(?:#(?:if|unless){TEMPLATE_TOKEN_WS}+(?:attr\.)?[a-zA-Z0-9_]+|else|/(?:if|unless)|(?:attr\.)?[a-zA-Z0-9_]+){TEMPLATE_TOKEN_WS}*\}}\}}"
 )
 _BLOCK_DIRECTIVE_RE = re.compile(
-    r"\{\{\s*(?:#(?:if|unless)\s+(?:attr\.)?[a-zA-Z0-9_]+|else|/(?:if|unless))\s*\}\}"
+    rf"\{{\{{{TEMPLATE_TOKEN_WS}*(?:#(?:if|unless){TEMPLATE_TOKEN_WS}+(?:attr\.)?[a-zA-Z0-9_]+|else|/(?:if|unless)){TEMPLATE_TOKEN_WS}*\}}\}}"
 )
 
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -207,6 +209,16 @@ def _filter_attribute(_tag: str, attr: str, value: str) -> Optional[str]:
     return value
 
 
+def normalize_template_tokens(raw_html: str) -> str:
+    """Normalize HTML non-breaking space entities inside {{ ... }} template tokens to plain spaces."""
+    if not raw_html or "{{" not in raw_html:
+        return raw_html
+    return _TEMPLATE_TOKEN_RE.sub(
+        lambda m: _TEMPLATE_TOKEN_WS_ENTITY_RE.sub(" ", m.group(0)),
+        raw_html,
+    )
+
+
 def sanitize_signature_html(raw_html: str, *, preserve_templates: bool = True) -> str:
     """Sanitize email signature HTML using an allowlist and optional template-token protection."""
     if not raw_html:
@@ -223,6 +235,8 @@ def sanitize_signature_html(raw_html: str, *, preserve_templates: bool = True) -
     block_tokens: list[str] = []
 
     if preserve_templates:
+        working = normalize_template_tokens(working)
+
         def _protect_in_tag(tag_match: re.Match[str]) -> str:
             tag_str = tag_match.group(0)
 
