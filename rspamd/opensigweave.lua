@@ -29,102 +29,204 @@ local CACHE_MAX_ENTRIES = 500
 local sig_cache = {}
 local sig_cache_count = 0
 
-local html_splitters = {
-    '<br[^>]*>[%s\r\n]*<br[^>]*>[%s\r\n]*<br[^>]*>[^<]*On .- wrote:',
-    '<br[^>]*>[%s\r\n]*<br[^>]*>[^<]*On .- wrote:',
-    '<br[^>]*>[%s\r\n]*[^<]*On .- wrote:',
-    '<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>[%s\r\n]*<[pP][^>]*>[%s\r\n]*On .- wrote:',
-    '<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>[%s\r\n]*<[pP][^>]*>[%s\r\n]*On .- wrote:',
-    '<[pP][^>]*>[%s\r\n]*On .- wrote:',
-    '<[dD][iI][vV][^>]*>[%s\r\n]*On .- wrote:',
-    '<p[^>]*>&nbsp;</p>[%s\r\n]*On .- wrote:',
-    '<hr[^>]*>[%s\r\n]*<b>From:</b>',
-    '<div[^>]*>[%s\r\n]*<hr[^>]*>[%s\r\n]*<b>From:</b>',
-    '<div class="gmail_quote"',
-    '<div class="quote"',
-    '<blockquote[^>]*type="cite"',
-    '<div class="moz%-cite%-prefix">',
-    '<hr tabindex="%-%d+"',
-    '<div id="divRplyFwdMsg"',
-    '<div style="border:none;border%-top:solid',
-    '<div data%-marker="__QUOTED_TEXT__"',
-    '<div class="yahoo_quoted"',
-    '<blockquote id="isReplyContent"',
-    '<span id="OLK_SRC_BODY_SECTION"',
-    '<div class="ox-[0-9a-f]+-quote"'
-}
+-- ASCII-only lowercasing so UTF-8 byte lengths remain identical to the original string.
+local function ascii_lower(str)
+    return (tostring(str or ""):gsub("[A-Z]", string.lower))
+end
 
-local plain_splitters = {
-    '\r?\n%-+ Original Message %-+',
-    '\r?\nOn .- wrote:',
-    '\r?\nAm .- schrieb .-*:',
-    '\r?\nLe .- a écrit%s*:',
-    '\r?\nEl .- escribió:',
-    '\r?\n_+?\r?\nFrom: .-\r?\nTo: ',
-    '\r?\nFrom: .-\r?\nTo: ',
-    '\r?\n".-" %S+@%S+',
-    '\r?\n> '
-}
+local function trim_ws(str)
+    return (tostring(str or ""):gsub("^[%s\r\n]+", ""):gsub("[%s\r\n]+$", ""))
+end
+
+local function normalize_crlf(str)
+    return (tostring(str or ""):gsub("\r\n", "\n"):gsub("\r", "\n"):gsub("\n", "\r\n"))
+end
 
 local function url_encode(str)
     if not str then return "" end
-    return tostring(str):gsub("([^%w%-_%.~])", function(c)
+    return (tostring(str):gsub("([^%w%-_%.~])", function(c)
         return string.format("%%%02X", string.byte(c))
-    end)
+    end))
+end
+
+-- Tier 1 structural HTML containers (matched against ascii_lower mirror)
+local html_splitters = {
+    '<div[^>]*class=["\'][^"\']*gmail_quote',
+    '<div[^>]*class=["\'][^"\']*gmail_attr',
+    '<div[^>]*id=["\']appendonsend["\']',
+    '<div[^>]*id=["\']divrplyfwdmsg["\']',
+    '<div[^>]*id=["\']x_divrplyfwdmsg["\']',
+    '<hr[^>]*tabindex=["\']%-1["\']',
+    '<div[^>]*style=["\'][^"\']*border:%s*none;%s*border%-top:%s*solid',
+    '<span[^>]*id=["\']olk_src_body_section["\']',
+    '<div[^>]*class=["\'][^"\']*moz%-cite%-prefix',
+    '<div[^>]*class=["\'][^"\']*k9mail%-quote',
+    '<div[^>]*class=["\'][^"\']*protonmail_quote',
+    '<blockquote[^>]*class=["\'][^"\']*proton%-quoted',
+    '<div[^>]*class=["\'][^"\']*yahoo_quoted',
+    '<div[^>]*class=["\'][^"\']*zmail_extra',
+    '<div[^>]*class=["\'][^"\']*zm_quote',
+    '<blockquote[^>]*class=["\'][^"\']*zm_quote',
+    '<hr[^>]*id=["\']zwchr["\']',
+    '<div[^>]*class=["\'][^"\']*ox%-[0-9a-f]+%-quote',
+    '<blockquote[^>]*type=["\']cite["\']',
+    '<blockquote[^>]*class=["\'][^"\']*gmail_quote',
+    '<blockquote[^>]*class=["\'][^"\']*mail_quote',
+    '<blockquote[^>]*id=["\']isreplycontent["\']',
+    '<div[^>]*data%-marker=["\']__quoted_text__["\']',
+    '<div[^>]*class=["\'][^"\']*mail_quote',
+    '<div[^>]*class=["\']quote["\']',
+    '<div[^>]*class=["\'][^"\']*%squote[%s"\']',
+    '<hr[^>]*>[%s\r\n]*<b[^>]*>from:</b>',
+    '<hr[^>]*>[%s\r\n]*<strong[^>]*>from:</strong>',
+    '<div[^>]*>[%s\r\n]*<hr[^>]*>[%s\r\n]*<b[^>]*>from:</b>',
+}
+
+local plain_splitters = {
+    '%-+ *original message *%-+',
+    '______+%s*\r?\n[ \t]*from:',
+    'on .- wrote:',
+    'am .- schrieb',
+    'le .- a \195\169crit',
+    'el .- escribi\195\179',
+    'il .- ha scritto',
+    'op .- schreef',
+    'em .- escreveu',
+    'from: .-\r?\nto: ',
+    '> ',
+}
+
+local CP1252_UTF8 = {
+    [0x80] = "\226\130\172", [0x82] = "\226\128\154", [0x83] = "\198\146",     [0x84] = "\226\128\158",
+    [0x85] = "\226\128\166", [0x86] = "\226\128\160", [0x87] = "\226\128\161", [0x88] = "\203\134",
+    [0x89] = "\226\128\176", [0x8A] = "\197\160",     [0x8B] = "\226\128\185", [0x8C] = "\197\146",
+    [0x8E] = "\197\189",     [0x91] = "\226\128\152", [0x92] = "\226\128\153", [0x93] = "\226\128\156",
+    [0x94] = "\226\128\157", [0x95] = "\226\128\162", [0x96] = "\226\128\147", [0x97] = "\226\128\148",
+    [0x98] = "\203\156",     [0x99] = "\226\132\162", [0x9A] = "\197\161",     [0x9B] = "\226\128\186",
+    [0x9C] = "\197\147",     [0x9E] = "\197\190",     [0x9F] = "\197\184",
+}
+
+local function extract_charset(ct_value)
+    if not ct_value or ct_value == "" then return "" end
+    local lower = ascii_lower(ct_value)
+    local cs = lower:match('charset%s*=%s*"([^"]+)"')
+        or lower:match("charset%s*=%s*'([^']+)'")
+        or lower:match("charset%s*=%s*([^;%s\r\n]+)")
+    if not cs then return "" end
+    return trim_ws(cs)
+end
+
+local function transcode_to_utf8(str, charset)
+    local raw = tostring(str or "")
+    local cs = trim_ws(ascii_lower(charset or ""))
+    if cs == "" or cs == "utf-8" or cs == "utf8" or cs == "us-ascii" or cs == "ascii" or cs == "ansi_x3.4-1968" then
+        return raw, true
+    end
+
+    if rspamd_util and rspamd_util.to_utf8 then
+        local ok, converted = pcall(rspamd_util.to_utf8, raw, cs)
+        if ok and converted then
+            return tostring(converted), true
+        end
+    end
+
+    if cs == "windows-1252" or cs == "cp1252" or cs == "iso-8859-1" or cs == "iso_8859-1" or cs == "latin1" or cs == "latin-1" then
+        local is_cp1252 = (cs == "windows-1252" or cs == "cp1252")
+        local out = raw:gsub("[\128-\255]", function(ch)
+            local b = string.byte(ch)
+            if is_cp1252 and CP1252_UTF8[b] then
+                return CP1252_UTF8[b]
+            end
+            return string.char(0xC0 + math.floor(b / 64), 0x80 + (b % 64))
+        end)
+        return out, true
+    end
+
+    return nil, false
 end
 
 local function fallback_html_to_plain(html_sig)
     local plain = tostring(html_sig or "")
-    plain = plain:gsub("<[bB][rR][^>]*>", "\n")
-    plain = plain:gsub("</[pP]>", "\n")
-    plain = plain:gsub("</[dD][iI][vV]>", "\n")
-    plain = plain:gsub("</[tT][rR]>", "\n")
-    plain = plain:gsub("<[lL][iI][^>]*>", "\n- ")
+    plain = plain:gsub("<[bB][rR][^>]*>", "\r\n")
+    plain = plain:gsub("</[pP]>", "\r\n")
+    plain = plain:gsub("</[dD][iI][vV]>", "\r\n")
+    plain = plain:gsub("</[tT][rR]>", "\r\n")
+    plain = plain:gsub("<[lL][iI][^>]*>", "\r\n- ")
     plain = plain:gsub("<[^>]+>", "")
     plain = plain:gsub("&nbsp;", " "):gsub("&amp;", "&"):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&quot;", '"')
-    plain = plain:gsub("\n\n+", "\n\n"):gsub("^[%s\r\n]+", ""):gsub("[%s\r\n]+$", "")
-    return plain
+    plain = normalize_crlf(plain)
+    plain = plain:gsub("\r\n\r\n+", "\r\n\r\n")
+    return trim_ws(plain)
+end
+
+local function clean_trailing_html_chunk(chunk)
+    local prev
+    repeat
+        prev = chunk
+        chunk = chunk:gsub("[%s\r\n]+$", "")
+        chunk = chunk:gsub("\194\160$", "")
+        chunk = chunk:gsub("&nbsp;[%s\r\n]*$", "")
+        chunk = chunk:gsub("&#160;[%s\r\n]*$", "")
+        chunk = chunk:gsub("<[bB][rR][^>]*>[%s\r\n]*$", "")
+        chunk = chunk:gsub("<[bB][rR][^>]*>[%s\r\n]*(</[dD][iI][vV]>)$", "%1")
+        chunk = chunk:gsub("<[bB][rR][^>]*>[%s\r\n]*(</[pP]>)$", "%1")
+
+        chunk = chunk:gsub("<[pP][^>]*>[%s\r\n]*</[pP]>$", "")
+        chunk = chunk:gsub("<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>$", "")
+        chunk = chunk:gsub("<[pP][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[pP]>$", "")
+        chunk = chunk:gsub("<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>$", "")
+        chunk = chunk:gsub("<[pP][^>]*>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*</[pP]>$", "")
+
+        chunk = chunk:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "")
+        chunk = chunk:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[dD][iI][vV]>$", "")
+        chunk = chunk:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[dD][iI][vV]>$", "")
+        chunk = chunk:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[dD][iI][vV]>$", "")
+        chunk = chunk:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "")
+
+        chunk = chunk:gsub("(</[dD][iI][vV]>)[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*$", "%1")
+    until chunk == prev
+    return chunk
 end
 
 local function clean_trailing_html(html, trim_whitespace)
     if not trim_whitespace then return html end
-    local prev
-    repeat
-        prev = html
-        html = html:gsub("[%s\r\n]+$", "")
-        html = html:gsub("\194\160$", "")
-        html = html:gsub("&nbsp;[%s\r\n]*$", "")
-        html = html:gsub("&#160;[%s\r\n]*$", "")
-        html = html:gsub("<[bB][rR][^>]*>[%s\r\n]*$", "")
-        html = html:gsub("<[bB][rR][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "</div>")
-        html = html:gsub("<[bB][rR][^>]*>[%s\r\n]*</[pP]>$", "</p>")
-
-        html = html:gsub("<[pP][^>]*>[%s\r\n]*</[pP]>$", "")
-        html = html:gsub("<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>$", "")
-        html = html:gsub("<[pP][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[pP]>$", "")
-        html = html:gsub("<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>$", "")
-        html = html:gsub("<[pP][^>]*>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*</[pP]>$", "")
-
-        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "")
-        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[dD][iI][vV]>$", "")
-        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[dD][iI][vV]>$", "")
-        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[dD][iI][vV]>$", "")
-        html = html:gsub("<[dD][iI][vV][^>]*>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*</[dD][iI][vV]>$", "")
-
-        html = html:gsub("</div>[%s\r\n]*<[bB][rR][^>]*>[%s\r\n]*$", "</div>")
-    until html == prev
-    return html
+    local s = tostring(html or "")
+    if #s <= 4096 then
+        return clean_trailing_html_chunk(s)
+    end
+    local cut_hint = #s - 4096
+    local aligned = s:find("<", cut_hint, true)
+    if not aligned or (aligned - cut_hint) > 512 then
+        aligned = cut_hint
+    end
+    local prefix = s:sub(1, aligned - 1)
+    local tail = clean_trailing_html_chunk(s:sub(aligned))
+    local out = prefix .. tail
+    if #tail < 256 and #prefix > 0 then
+        local c2 = math.max(1, #out - 4096)
+        local a2 = out:find("<", c2, true)
+        if not a2 or (a2 - c2) > 512 then a2 = c2 end
+        out = out:sub(1, a2 - 1) .. clean_trailing_html_chunk(out:sub(a2))
+    end
+    return out
 end
 
 local function clean_trailing_plain(plain, trim_whitespace)
     if not trim_whitespace then return plain end
+    local s = tostring(plain or "")
+    local tail_start = math.max(1, #s - 2048)
+    local prefix = s:sub(1, tail_start - 1)
+    local tail = s:sub(tail_start)
     local prev
     repeat
-        prev = plain
-        plain = plain:gsub("[%s\r\n]+$", "")
-        plain = plain:gsub("\194\160$", "")
-    until plain == prev
-    return plain
+        prev = tail
+        tail = tail:gsub("[%s\r\n]+$", "")
+        tail = tail:gsub("\194\160$", "")
+    until tail == prev
+    if tail == "" and prefix ~= "" then
+        return clean_trailing_plain(prefix, true)
+    end
+    return prefix .. tail
 end
 
 local function strip_leading_empty_html(str)
@@ -137,40 +239,405 @@ local function strip_leading_empty_html(str)
         str = str:gsub("^<[pP][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[pP]>", "")
         str = str:gsub("^<[pP][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[pP]>", "")
         str = str:gsub("^<[pP][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[pP]>", "")
-        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*</[dD][iI][vV]>", "")
-        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[dD][iI][vV]>", "")
-        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[dD][iI][vV]>", "")
-        str = str:gsub("^<[dD][iI][vV][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[dD][iI][vV]>", "")
+        -- Preserve structural quote/reply anchor divs (e.g., <div id="appendonsend"></div>)
+        local empty_div_end = nil
+        for _, pat in ipairs({
+            "^<[dD][iI][vV][^>]*>[%s\r\n]*</[dD][iI][vV]>",
+            "^<[dD][iI][vV][^>]*>[%s\r\n]*&nbsp;[%s\r\n]*</[dD][iI][vV]>",
+            "^<[dD][iI][vV][^>]*>[%s\r\n]*&#160;[%s\r\n]*</[dD][iI][vV]>",
+            "^<[dD][iI][vV][^>]*>[%s\r\n]*\194\160[%s\r\n]*</[dD][iI][vV]>",
+        }) do
+            local _, e = str:find(pat)
+            if e then
+                local open_tag = ascii_lower(str:match("^<[^>]+>"))
+                if not open_tag:find("appendonsend", 1, true)
+                    and not open_tag:find("divrplyfwd", 1, true)
+                    and not open_tag:find("quote", 1, true)
+                then
+                    empty_div_end = e
+                    break
+                end
+            end
+        end
+        if empty_div_end then
+            str = str:sub(empty_div_end + 1)
+        end
     until str == prev
     return str
+end
+
+local function is_attribution_text(plain_line)
+    local s = trim_ws(ascii_lower(plain_line))
+    if s == "" or #s > 300 or s:find("\n", 1, true) then
+        return false
+    end
+    s = s:gsub("[%s]+", " ")
+    if s:match("^%-+ *original message *%-+$")
+        or s:match("^%-+ *urspr\195\188ngliche nachricht *%-+$")
+        or s:match("^%-+ *ursprungliche nachricht *%-+$")
+        or s:match("^%-+ *message d'origine *%-+$")
+        or s:match("^%-+ *mensaje original *%-+$")
+        or s:match("^%-+ *forwarded message *%-+$")
+        or s:match("^begin forwarded message:?$")
+    then
+        return true
+    end
+    if s:match("^on .+ wrote:$")
+        or s:match("^am .+ schrieb[^:]*:$")
+        or s:match("^le .+ a \195\169crit%s*:$")
+        or s:match("^le .+ a ecrit%s*:$")
+        or s:match("^el .+ escribi\195\179:$")
+        or s:match("^el .+ escribio:$")
+        or s:match("^il .+ ha scritto%s*:$")
+        or s:match("^op .+ schreef[^:]*:$")
+        or s:match("^em .+ escreveu:$")
+    then
+        return true
+    end
+    return false
+end
+
+local function strip_html_tags_inline(frag)
+    local t = tostring(frag or ""):gsub("<[^>]+>", " ")
+    t = t:gsub("&nbsp;", " "):gsub("&#160;", " "):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&"):gsub("&eacute;", "\195\169"):gsub("&oacute;", "\195\179")
+    return trim_ws(t:gsub("[%s\r\n]+", " "))
+end
+
+local function backtrack_html_attribution(lower_s, best_s)
+    local win_start = math.max(1, best_s - 420)
+    local win = lower_s:sub(win_start, best_s - 1)
+    -- Peel off trailing whitespace / <br> spacers between attribution and quote block
+    local trimmed_end = #win
+    while trimmed_end > 0 do
+        local sub = win:sub(1, trimmed_end)
+        local ws_s = sub:find("[%s\r\n]+$")
+        if ws_s then
+            trimmed_end = ws_s - 1
+        else
+            local br_s = sub:find("<br[^>]*>$")
+            if br_s then
+                trimmed_end = br_s - 1
+            else
+                break
+            end
+        end
+    end
+    if trimmed_end == 0 then return best_s end
+
+    local sub = win:sub(1, trimmed_end)
+    -- Case 1: Attribution is inside an atomic <div...>...</div > or <p...>...</p>
+    local close_tag = sub:match("</(div)>$") or sub:match("</(p)>$")
+    if close_tag then
+        local last_open = nil
+        local search_p = 1
+        local tag_pat = "<" .. close_tag .. "[^>]*>"
+        while true do
+            local os_idx = sub:find(tag_pat, search_p)
+            if not os_idx then break end
+            last_open = os_idx
+            search_p = os_idx + 1
+        end
+        if last_open then
+            local candidate = sub:sub(last_open)
+            -- Reject if another closing div/p sits inside before the final close tag
+            local inner = candidate:sub(1, #candidate - (#close_tag + 3))
+            if not inner:find("</div", 1, true) and not inner:find("</p", 1, true) then
+                if is_attribution_text(strip_html_tags_inline(inner)) then
+                    return win_start + last_open - 1
+                end
+            end
+        end
+    end
+
+    -- Case 2: Bare text after last block tag / <br> / newline
+    local boundary_end = 0
+    local pos = 1
+    while true do
+        local _, e = sub:find("<br[^>]*>", pos)
+        if not e then break end
+        if e > boundary_end then boundary_end = e end
+        pos = e + 1
+    end
+    for _, pat in ipairs({ "</p>", "</div>", "<body[^>]*>", "<hr[^>]*>" }) do
+        local p2 = 1
+        while true do
+            local _, e = sub:find(pat, p2)
+            if not e then break end
+            if e > boundary_end then boundary_end = e end
+            p2 = e + 1
+        end
+    end
+    local tail_frag = sub:sub(boundary_end + 1)
+    local lead_ws = tail_frag:match("^[%s\r\n]*")
+    local frag_offset = boundary_end + 1 + (lead_ws and #lead_ws or 0)
+    local plain_cand = strip_html_tags_inline(sub:sub(frag_offset))
+    if is_attribution_text(plain_cand) then
+        return win_start + frag_offset - 1
+    end
+
+    return best_s
+end
+
+local function find_html_split_pos(html_str, custom_splitters)
+    local lower_s = ascii_lower(html_str)
+    local patterns = custom_splitters or html_splitters
+    local best_s = nil
+
+    for _, pattern in ipairs(patterns) do
+        local pat_l = ascii_lower(pattern)
+        local s = string.find(lower_s, pat_l)
+        if s and (not best_s or s < best_s) then
+            best_s = s
+        end
+    end
+
+    if best_s then
+        return backtrack_html_attribution(lower_s, best_s)
+    end
+
+    -- Tier 2: bounded attribution scan (no cross-paragraph or cross-<br> matching)
+    local anchors = {
+        { pat = "wrote:", expand_colon = false },
+        { pat = "schrieb", expand_colon = true },
+        { pat = "a \195\169crit", expand_colon = true },
+        { pat = "a ecrit", expand_colon = true },
+        { pat = "escribi\195\179", expand_colon = true },
+        { pat = "escribio", expand_colon = true },
+        { pat = "ha scritto", expand_colon = true },
+        { pat = "schreef", expand_colon = true },
+        { pat = "escreveu", expand_colon = true },
+        { pat = "original message", expand_colon = false },
+    }
+    local tier2_best = nil
+    for _, spec in ipairs(anchors) do
+        local a_s, a_e = lower_s:find(spec.pat, 1, true)
+        while a_s do
+            local end_pos = a_e
+            local span_valid = true
+            if spec.expand_colon then
+                local colon_pos = lower_s:find(":", a_e, true)
+                if colon_pos and (colon_pos - a_e) <= 100 then
+                    local between = lower_s:sub(a_e, colon_pos)
+                    if between:find("</p>", 1, true) or between:find("</div>", 1, true) or between:find("<br", 1, true) or between:find("\n", 1, true) then
+                        span_valid = false
+                    else
+                        end_pos = colon_pos
+                    end
+                else
+                    span_valid = false
+                end
+            end
+
+            if span_valid then
+                local win_start = math.max(1, a_s - 280)
+                local slice = lower_s:sub(win_start, math.min(#lower_s, end_pos + 20))
+                local rel_anchor_end = end_pos - win_start + 1
+                local head_part = slice:sub(1, rel_anchor_end)
+                -- Find nearest structural break inside head_part before anchor
+                local cut_rel = 1
+                for _, brk in ipairs({ "</p>", "</div>", "<br[^>]*>", "<body[^>]*>", "<hr[^>]*>", "\r?\n[%s]*\r?\n" }) do
+                    local p = 1
+                    while true do
+                        local _, e = head_part:find(brk, p)
+                        if not e then break end
+                        if (e + 1) > cut_rel then cut_rel = e + 1 end
+                        p = e + 1
+                    end
+                end
+                -- Also check if enclosed inside <p...> or <div...> starting after cut_rel
+                local local_slice = head_part:sub(cut_rel)
+                local container_rel = nil
+                for _, cpat in ipairs({ "<p[^>]*>", "<div[^>]*>" }) do
+                    local p = 1
+                    while true do
+                        local cs_idx, ce_idx = local_slice:find(cpat, p)
+                        if not cs_idx then break end
+                        container_rel = ce_idx + 1
+                        p = cs_idx + 1
+                    end
+                end
+                local text_start_rel = cut_rel + (container_rel and (container_rel - 1) or 0)
+                local raw_span = head_part:sub(text_start_rel)
+                local lead_ws = raw_span:match("^[%s\r\n]*")
+                local cand_pos = win_start + text_start_rel + (lead_ws and #lead_ws or 0) - 1
+                local cand_plain = strip_html_tags_inline(head_part:sub(text_start_rel))
+                if is_attribution_text(cand_plain) then
+                    if container_rel then
+                        local pre_tag = local_slice:sub(1, container_rel - 1)
+                        local open_tag_start = pre_tag:match(".*()<[pd]")
+                        if open_tag_start then
+                            cand_pos = win_start + cut_rel + open_tag_start - 2
+                        end
+                    end
+                    if not tier2_best or cand_pos < tier2_best then
+                        tier2_best = cand_pos
+                    end
+                    break
+                end
+            end
+            a_s, a_e = lower_s:find(spec.pat, end_pos + 1, true)
+        end
+    end
+    return tier2_best
+end
+
+local function find_plain_split_pos(plain_str, custom_splitters)
+    if custom_splitters and custom_splitters ~= plain_splitters then
+        local lower_s = ascii_lower(plain_str)
+        local best_s = nil
+        for _, pat in ipairs(custom_splitters) do
+            local s = string.find(lower_s, ascii_lower(pat))
+            if s and (not best_s or s < best_s) then best_s = s end
+        end
+        return best_s
+    end
+
+    local lower_s = ascii_lower(plain_str)
+    local lines = {}
+    local idx = 1
+    while idx <= #lower_s do
+        local nl_pos = lower_s:find("\n", idx, true)
+        local line_end = nl_pos or #lower_s
+        local raw_line = lower_s:sub(idx, line_end)
+        local stripped = raw_line:gsub("[\r\n]+$", "")
+        table.insert(lines, { start_pos = idx, text = stripped })
+        if not nl_pos then break end
+        idx = nl_pos + 1
+    end
+
+    local tier2_quote_pos = nil
+    for i, entry in ipairs(lines) do
+        local t = entry.text
+        local t_trim = trim_ws(t)
+
+        -- Ignore lines already inside an older `>` quoted block when picking Tier 1 split point
+        local is_quoted = (t:match("^%s*>") ~= nil)
+        if not is_quoted and t_trim ~= "" then
+            if is_attribution_text(t_trim) then
+                return entry.start_pos
+            end
+
+            -- Outlook desktop underscore divider followed by From:
+            if t_trim:match("^______+$") and lines[i + 1] then
+                if trim_ws(lines[i + 1].text):match("^from:%s*%S") then
+                    return entry.start_pos
+                end
+            end
+
+            -- Consecutive From: / Sent|Date|To: headers (Outlook/Apple forward or reply)
+            if t_trim:match("^from:%s*%S") and lines[i + 1] then
+                local nxt = trim_ws(lines[i + 1].text)
+                if nxt:match("^sent:%s*%S") or nxt:match("^date:%s*%S") or nxt:match("^to:%s*%S") then
+                    return entry.start_pos
+                end
+            end
+
+            -- 2-line wrapped attribution (line 1 must not end with a sentence period)
+            if i > 1 and not lines[i - 1].text:match("^%s*>") then
+                local prev_t = trim_ws(lines[i - 1].text)
+                if prev_t ~= "" and not prev_t:match("%.$") and #prev_t <= 220 then
+                    if prev_t:match("^on ") or prev_t:match("^am ") or prev_t:match("^le ")
+                        or prev_t:match("^el ") or prev_t:match("^il ") or prev_t:match("^op ") or prev_t:match("^em ")
+                    then
+                        local combined = prev_t .. " " .. t_trim
+                        if is_attribution_text(combined) then
+                            return lines[i - 1].start_pos
+                        end
+                    end
+                end
+            end
+        elseif is_quoted and not tier2_quote_pos then
+            if t:match("^%s*>+%s") or t:match("^%s*>+$") then
+                tier2_quote_pos = entry.start_pos
+            end
+        end
+    end
+
+    return tier2_quote_pos
+end
+
+local function remove_case_insensitive_spans(str, patterns)
+    local out = tostring(str or "")
+    for _, pat in ipairs(patterns) do
+        local changed = true
+        while changed do
+            changed = false
+            local lower_out = ascii_lower(out)
+            local s, e = lower_out:find(pat)
+            if s and e then
+                out = out:sub(1, s - 1) .. out:sub(e + 1)
+                changed = true
+            end
+        end
+    end
+    return out
+end
+
+local MOBILE_HTML_PATTERNS = {
+    '<div[^>]*id=["\']ms%-outlook%-mobile%-signature["\'][^>]*>.-</div>',
+    '<div[^>]*>[^<\r\n]*sent from my [^<]+</div>',
+    '<div[^>]*>[^<\r\n]*get outlook for [^<]+</div>',
+    '<div[^>]*>[^<\r\n]*sent from proton mail[^<]*</div>',
+    '<div[^>]*>[^<\r\n]*sent with proton mail[^<]*</div>',
+    '<div[^>]*>[^<\r\n]*sent from yahoo mail[^<]*</div>',
+    '<div[^>]*>[^<\r\n]*sent with spark[^<]*</div>',
+    '<div[^>]*>[^<\r\n]*sent from bluemail[^<]*</div>',
+    '<div[^>]*>[^<\r\n]*sent from mail for windows[^<]*</div>',
+    '<p[^>]*>[^<\r\n]*sent from my [^<]+</p>',
+    '<p[^>]*>[^<\r\n]*get outlook for [^<]+</p>',
+    '<br[^>]*>[%s\r\n]*sent from my [^<\r\n]+',
+    '<br[^>]*>[%s\r\n]*get outlook for [^<\r\n]+',
+    '\r?\nsent from my [^\r\n<]+',
+    '\r?\nget outlook for [^\r\n<]+',
+}
+
+local MOBILE_PLAIN_PATTERNS = {
+    '\r?\nsent from my [^\r\n]+',
+    '\r?\nget outlook for [^\r\n]+',
+    '\r?\nsent from proton mail[^\r\n]*',
+    '\r?\nsent with proton mail[^\r\n]*',
+    '\r?\nsent from yahoo mail[^\r\n]*',
+    '\r?\nsent with spark[^\r\n]*',
+    '\r?\nsent from bluemail[^\r\n]*',
+    '\r?\nsent from mail for windows[^\r\n]*',
+    '^sent from my [^\r\n]+\r?\n?',
+    '^get outlook for [^\r\n]+\r?\n?',
+}
+
+local function strip_mobile_signoffs(str, is_html)
+    if is_html then
+        return remove_case_insensitive_spans(str, MOBILE_HTML_PATTERNS)
+    end
+    return remove_case_insensitive_spans(str, MOBILE_PLAIN_PATTERNS)
 end
 
 local function splice_body_logic(decoded_payload, splitters, signature, is_html, is_reply, opts_flags, task)
     local trim_whitespace = opts_flags.trim_whitespace
     local strip_device_signatures = opts_flags.strip_device_signatures
-    local spliced = decoded_payload
-    local success = false
+    local spliced = tostring(decoded_payload or "")
 
-    if strip_device_signatures then
-        spliced = spliced:gsub("\r?\n[Ss]ent from my [^\r\n<]+", "")
-        spliced = spliced:gsub("\r?\n[Gg]et Outlook for [^\r\n<]+", "")
-        spliced = spliced:gsub("<[bB][rR]%s*/?>[Ss]ent from my [^<]+", "")
-        spliced = spliced:gsub("<[bB][rR]%s*/?>[Gg]et Outlook for [^<]+", "")
-    end
-
-    local html_spacer_top = '\n<div style="display:block; clear:both; margin-top: 12px;">\n'
-    local html_spacer_bottom = '\n</div>\n<br>\n'
+    local html_spacer_top = '\r\n<div data-osw-sig="1" style="display:block; clear:both; margin-top: 12px;">\r\n'
+    local html_spacer_bottom = '\r\n</div>\r\n<br>\r\n'
 
     if is_reply then
-        local best_s = nil
-        for _, pattern in ipairs(splitters) do
-            local s = string.find(spliced, pattern)
-            if s and (not best_s or s < best_s) then best_s = s end
+        local custom_arg = nil
+        if is_html and splitters and splitters ~= html_splitters then
+            custom_arg = splitters
+        elseif (not is_html) and splitters and splitters ~= plain_splitters then
+            custom_arg = splitters
         end
+
+        local best_s = is_html
+            and find_html_split_pos(spliced, custom_arg)
+            or find_plain_split_pos(spliced, custom_arg)
 
         if best_s then
             local before = string.sub(spliced, 1, best_s - 1)
             local after = string.sub(spliced, best_s)
+
+            if strip_device_signatures then
+                before = strip_mobile_signoffs(before, is_html)
+            end
 
             if is_html then
                 before = clean_trailing_html(before, trim_whitespace)
@@ -183,41 +650,49 @@ local function splice_body_logic(decoded_payload, splitters, signature, is_html,
                 after = trim_whitespace and after:gsub("^[%s\r\n]+", "") or after
                 spliced = before .. "\r\n\r\n" .. clean_sig .. "\r\n\r\n" .. after
             end
-            success = true
             if task then
                 rspamd_logger.infox(task, "OpenSigWeave: Successfully injected inline reply signature.")
             end
+            return spliced, true
         end
     end
 
-    if not success then
-        if is_html then
-            local last_body_s = nil
-            for s in string.gmatch(spliced, "()</[bB][oO][dD][yY]>") do last_body_s = s end
-            local clean_sig = trim_whitespace and clean_trailing_html(signature, true):gsub("^[%s\r\n]+", "") or signature
+    if is_html then
+        local last_body_s = nil
+        for s in string.gmatch(ascii_lower(spliced), "()</body>") do last_body_s = s end
+        local clean_sig = trim_whitespace and clean_trailing_html(signature, true):gsub("^[%s\r\n]+", "") or signature
 
-            if last_body_s then
-                local before = clean_trailing_html(string.sub(spliced, 1, last_body_s - 1), trim_whitespace)
-                local after = string.sub(spliced, last_body_s)
-                spliced = before .. html_spacer_top .. clean_sig .. html_spacer_bottom .. after
-            else
-                spliced = clean_trailing_html(spliced, trim_whitespace) .. html_spacer_top .. clean_sig .. html_spacer_bottom
+        if last_body_s then
+            local before = string.sub(spliced, 1, last_body_s - 1)
+            if strip_device_signatures then
+                before = strip_mobile_signoffs(before, true)
             end
+            before = clean_trailing_html(before, trim_whitespace)
+            local after = string.sub(spliced, last_body_s)
+            spliced = before .. html_spacer_top .. clean_sig .. html_spacer_bottom .. after
         else
-            local clean_sig = trim_whitespace and clean_trailing_plain(signature, true):gsub("^[%s\r\n]+", "") or signature
-            spliced = clean_trailing_plain(spliced, trim_whitespace) .. "\r\n\r\n" .. clean_sig .. "\r\n"
+            local body_part = spliced
+            if strip_device_signatures then
+                body_part = strip_mobile_signoffs(body_part, true)
+            end
+            spliced = clean_trailing_html(body_part, trim_whitespace) .. html_spacer_top .. clean_sig .. html_spacer_bottom
         end
-        success = true
-        if task then
-            rspamd_logger.infox(task, "OpenSigWeave: Successfully appended new email signature to bottom.")
+    else
+        local body_part = spliced
+        if strip_device_signatures then
+            body_part = strip_mobile_signoffs(body_part, false)
         end
+        local clean_sig = trim_whitespace and clean_trailing_plain(signature, true):gsub("^[%s\r\n]+", "") or signature
+        spliced = clean_trailing_plain(body_part, trim_whitespace) .. "\r\n\r\n" .. clean_sig .. "\r\n"
     end
-
-    return spliced, success
+    if task then
+        rspamd_logger.infox(task, "OpenSigWeave: Successfully appended new email signature to bottom.")
+    end
+    return spliced, true
 end
 
 local function unfold_headers(hdr_str)
-    return hdr_str:gsub("\r?\n([ \t]+)", " ")
+    return (hdr_str:gsub("\r?\n([ \t]+)", " "))
 end
 
 local function extract_header_value(unfolded_hdrs, target_name_lower)
@@ -232,7 +707,7 @@ end
 
 local function extract_boundary(ct_value)
     if not ct_value then return nil end
-    local lower_ct = ct_value:lower()
+    local lower_ct = ascii_lower(ct_value)
     local b_start = lower_ct:find("boundary%s*=")
     if not b_start then return nil end
     local after_eq = ct_value:sub(b_start):match("^[Bb][Oo][Uu][Nn][Dd][Aa][Rr][Yy]%s*=%s*(.+)$")
@@ -247,7 +722,6 @@ end
 local function split_headers_and_body(raw_part)
     local sep_s, sep_e = raw_part:find("\r?\n\r?\n")
     if not sep_s then
-        -- Empty body or header-only segment
         return raw_part, "", "\r\n\r\n"
     end
     local hdrs = raw_part:sub(1, sep_s - 1)
@@ -277,12 +751,11 @@ local function rewrite_part_headers_utf8_qp(part_headers, default_subtype)
         local name = hdr_block:match("^([A-Za-z0-9%-]+):")
         local lname = name and name:lower() or ""
         if lname == "content-transfer-encoding" then
-            -- Skip; replaced with quoted-printable below.
+            -- Replaced below with quoted-printable.
         elseif lname == "content-type" then
             saw_ct = true
             local clean_ct = hdr_block:gsub("[\r\n]+$", "")
-            local lower_ct = clean_ct:lower()
-            if lower_ct:find("charset%s*=") then
+            if ascii_lower(clean_ct):find("charset%s*=") then
                 clean_ct = clean_ct:gsub("([Cc][Hh][Aa][Rr][Ss][Ee][Tt]%s*=%s*[\"']?)[^;\r\n\"']+([\"']?)", 'charset="utf-8"')
             else
                 clean_ct = clean_ct .. '; charset="utf-8"'
@@ -302,21 +775,34 @@ local function rewrite_part_headers_utf8_qp(part_headers, default_subtype)
 end
 
 local function decode_payload(raw_payload, encoding)
-    local enc = (encoding or "7bit"):lower()
-    local decoded = tostring(raw_payload)
-    if enc:find("base64", 1, true) then
-        local dec = rspamd_util.decode_base64(raw_payload)
-        if dec then decoded = tostring(dec) end
+    local enc = trim_ws(ascii_lower(encoding or "7bit"))
+    local raw_str = tostring(raw_payload or "")
+    if enc == "" or enc == "7bit" or enc == "8bit" or enc == "binary" then
+        return raw_str, true
+    elseif enc:find("base64", 1, true) then
+        if trim_ws(raw_str) == "" then
+            return "", true
+        end
+        local dec = rspamd_util.decode_base64(raw_str)
+        if not dec then
+            return nil, false
+        end
+        return tostring(dec), true
     elseif enc:find("quoted-printable", 1, true) then
-        local dec = rspamd_util.decode_qp(raw_payload)
-        if dec then decoded = tostring(dec) end
+        local dec = rspamd_util.decode_qp(raw_str)
+        if not dec then
+            return nil, false
+        end
+        return tostring(dec), true
     end
-    return decoded
+    return nil, false
 end
 
 local function encode_qp_payload(str)
-    local enc = rspamd_util.encode_qp(str, 76)
-    return enc and tostring(enc) or str
+    local crlf_str = normalize_crlf(str)
+    local enc = rspamd_util.encode_qp(crlf_str, 76)
+    local out = enc and tostring(enc) or crlf_str
+    return (out:gsub("[%s\r\n]+$", ""))
 end
 
 local function find_next_boundary(body_str, delim, from_pos)
@@ -337,7 +823,35 @@ local function find_next_boundary(body_str, delim, from_pos)
     return nil
 end
 
-local function process_multipart_body(body_str, boundary, ctx, state)
+local function is_protected_or_attachment_part(part_ct_lower, part_disp_lower, parent_ct_lower)
+    if part_disp_lower:match("^%s*attachment")
+        or part_disp_lower:find("filename%s*=")
+        or part_disp_lower:find("filename%*=")
+        or part_ct_lower:find("name%s*=")
+        or part_ct_lower:find("name%*=")
+    then
+        return true
+    end
+    -- Untyped children inside multipart/digest default to message/rfc822 (RFC 2046)
+    if part_ct_lower == "" and parent_ct_lower:find("multipart/digest", 1, true) then
+        return true
+    end
+    if part_ct_lower:find("multipart/signed", 1, true)
+        or part_ct_lower:find("multipart/encrypted", 1, true)
+        or part_ct_lower:find("multipart/report", 1, true)
+        or part_ct_lower:find("multipart/digest", 1, true)
+        or part_ct_lower:find("message/rfc822", 1, true)
+        or part_ct_lower:find("text/calendar", 1, true)
+        or part_ct_lower:find("application/ics", 1, true)
+        or part_ct_lower:find("application/pkcs7", 1, true)
+        or part_ct_lower:find("application/pgp", 1, true)
+    then
+        return true
+    end
+    return false
+end
+
+local function process_multipart_body(body_str, boundary, ctx, state, parent_ct_lower)
     if not boundary or boundary == "" then
         return body_str
     end
@@ -348,6 +862,7 @@ local function process_multipart_body(body_str, boundary, ctx, state)
         return body_str
     end
 
+    local parent_lower = parent_ct_lower or ""
     local pieces = { body_str:sub(1, first_s - 1) }
     local cur_s, cur_e = first_s, first_e
 
@@ -359,7 +874,6 @@ local function process_multipart_body(body_str, boundary, ctx, state)
             break
         end
 
-        -- Consume optional transport padding and line break after boundary line
         local line_end = body_str:find("\n", rest_start, true)
         if not line_end then
             table.insert(pieces, body_str:sub(cur_s))
@@ -375,7 +889,6 @@ local function process_multipart_body(body_str, boundary, ctx, state)
             break
         end
 
-        -- Preserve the single CRLF/LF immediately preceding the next boundary delimiter
         local part_end = next_s - 1
         local trailing_nl = ""
         if part_end >= part_start and body_str:sub(part_end, part_end) == "\n" then
@@ -392,42 +905,66 @@ local function process_multipart_body(body_str, boundary, ctx, state)
         local part_hdrs, part_body, hdr_sep = split_headers_and_body(part_raw)
         local unfolded = unfold_headers(part_hdrs)
         local part_ct = extract_header_value(unfolded, "content-type") or ""
-        local part_ct_lower = part_ct:lower()
-        local part_disp = (extract_header_value(unfolded, "content-disposition") or ""):lower()
+        local part_ct_lower = ascii_lower(part_ct)
+        local part_disp = ascii_lower(extract_header_value(unfolded, "content-disposition") or "")
         local part_cte = extract_header_value(unfolded, "content-transfer-encoding") or "7bit"
 
-        local is_attachment = part_disp:match("^%s*attachment") ~= nil
-
-        if is_attachment
-            or part_ct_lower:find("multipart/signed", 1, true)
-            or part_ct_lower:find("multipart/encrypted", 1, true)
-            or part_ct_lower:find("message/rfc822", 1, true)
-        then
+        if is_protected_or_attachment_part(part_ct_lower, part_disp, parent_lower) then
             table.insert(pieces, part_raw)
         elseif part_ct_lower:find("multipart/", 1, true) then
             local sub_boundary = extract_boundary(part_ct)
             if sub_boundary then
-                local updated_sub_body = process_multipart_body(part_body, sub_boundary, ctx, state)
+                local updated_sub_body = process_multipart_body(part_body, sub_boundary, ctx, state, part_ct_lower)
                 table.insert(pieces, part_hdrs .. hdr_sep .. updated_sub_body)
             else
                 table.insert(pieces, part_raw)
             end
         elseif part_ct_lower:find("text/html", 1, true) and not state.html_done then
-            local decoded = decode_payload(part_body, part_cte)
-            local spliced = splice_body_logic(decoded, html_splitters, ctx.html_sig, true, ctx.is_reply, ctx.flags, ctx.task)
-            local encoded = encode_qp_payload(spliced)
-            local new_hdrs = rewrite_part_headers_utf8_qp(part_hdrs, "html")
-            table.insert(pieces, new_hdrs .. "\r\n\r\n" .. encoded)
-            state.html_done = true
-            state.modified = true
+            local decoded, dec_ok = decode_payload(part_body, part_cte)
+            if dec_ok then
+                local utf8_body, cs_ok = transcode_to_utf8(decoded, extract_charset(part_ct))
+                if cs_ok then
+                    local spliced = splice_body_logic(utf8_body, html_splitters, ctx.html_sig, true, ctx.is_reply, ctx.flags, ctx.task)
+                    local encoded = encode_qp_payload(spliced)
+                    local new_hdrs = rewrite_part_headers_utf8_qp(part_hdrs, "html")
+                    table.insert(pieces, new_hdrs .. "\r\n\r\n" .. encoded)
+                    state.html_done = true
+                    state.modified = true
+                else
+                    if ctx.task then
+                        rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping text/html part with unsupported charset (%s)", extract_charset(part_ct))
+                    end
+                    table.insert(pieces, part_raw)
+                end
+            else
+                if ctx.task then
+                    rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping text/html part after %s decode failure", part_cte)
+                end
+                table.insert(pieces, part_raw)
+            end
         elseif (part_ct_lower == "" or part_ct_lower:find("text/plain", 1, true)) and not state.plain_done then
-            local decoded = decode_payload(part_body, part_cte)
-            local spliced = splice_body_logic(decoded, plain_splitters, ctx.plain_sig, false, ctx.is_reply, ctx.flags, ctx.task)
-            local encoded = encode_qp_payload(spliced)
-            local new_hdrs = rewrite_part_headers_utf8_qp(part_hdrs, "plain")
-            table.insert(pieces, new_hdrs .. "\r\n\r\n" .. encoded)
-            state.plain_done = true
-            state.modified = true
+            local decoded, dec_ok = decode_payload(part_body, part_cte)
+            if dec_ok then
+                local utf8_body, cs_ok = transcode_to_utf8(decoded, extract_charset(part_ct))
+                if cs_ok then
+                    local spliced = splice_body_logic(utf8_body, plain_splitters, ctx.plain_sig, false, ctx.is_reply, ctx.flags, ctx.task)
+                    local encoded = encode_qp_payload(spliced)
+                    local new_hdrs = rewrite_part_headers_utf8_qp(part_hdrs, "plain")
+                    table.insert(pieces, new_hdrs .. "\r\n\r\n" .. encoded)
+                    state.plain_done = true
+                    state.modified = true
+                else
+                    if ctx.task then
+                        rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping text/plain part with unsupported charset (%s)", extract_charset(part_ct))
+                    end
+                    table.insert(pieces, part_raw)
+                end
+            else
+                if ctx.task then
+                    rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping text/plain part after %s decode failure", part_cte)
+                end
+                table.insert(pieces, part_raw)
+            end
         else
             table.insert(pieces, part_raw)
         end
@@ -450,15 +987,17 @@ local function rewrite_top_headers(raw_headers, new_ct, new_cte, ensure_mime_ver
         if line == "" then break end
         local is_new_header = line:match("^[A-Za-z0-9%-]+:")
         if is_new_header then
-            local lname = line:match("^([A-Za-z0-9%-]+):"):lower()
-            if lname == "content-type" then
+            local lname = ascii_lower(line:match("^([A-Za-z0-9%-]+):"))
+            if lname == "content-type" and new_ct then
                 skip_mode = true
                 table.insert(out, "Content-Type: " .. new_ct .. "\r\n")
                 has_ct = true
-            elseif lname == "content-transfer-encoding" then
+            elseif lname == "content-transfer-encoding" and new_cte then
                 skip_mode = true
                 table.insert(out, "Content-Transfer-Encoding: " .. new_cte .. "\r\n")
                 has_cte = true
+            elseif lname == "content-length" or lname == "x-opensigweave-injected" then
+                skip_mode = true
             elseif lname == "mime-version" then
                 skip_mode = false
                 has_mime_version = true
@@ -472,42 +1011,66 @@ local function rewrite_top_headers(raw_headers, new_ct, new_cte, ensure_mime_ver
         end
     end
 
-    if not has_ct then
+    if new_ct and not has_ct then
         table.insert(out, "Content-Type: " .. new_ct .. "\r\n")
     end
-    if not has_cte then
+    if new_cte and not has_cte then
         table.insert(out, "Content-Transfer-Encoding: " .. new_cte .. "\r\n")
     end
     if ensure_mime_version and not has_mime_version then
         table.insert(out, "MIME-Version: 1.0\r\n")
     end
+    table.insert(out, "X-OpenSigWeave-Injected: 1\r\n")
 
     return table.concat(out, ""):gsub("[\r\n]+$", ""), has_mime_version
 end
 
 local function transform_message(raw_headers, raw_body, ct_header, cte_header, ctx)
-    local ct_lower = (ct_header or ""):lower()
+    local ct_lower = ascii_lower(ct_header or "")
     local is_multipart = ct_lower:find("multipart/", 1, true) ~= nil
     local is_flat_html = (not is_multipart) and (ct_lower:find("text/html", 1, true) ~= nil)
     local is_flat_plain = (not is_multipart) and (not is_flat_html) and (ct_lower == "" or ct_lower:find("text/plain", 1, true) ~= nil)
 
     if is_flat_plain then
+        local decoded, dec_ok = decode_payload(raw_body, cte_header)
+        if not dec_ok then
+            if ctx.task then
+                rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping flat text/plain message after %s decode failure", cte_header)
+            end
+            return false, nil, nil
+        end
+        local utf8_body, cs_ok = transcode_to_utf8(decoded, extract_charset(ct_header))
+        if not cs_ok then
+            if ctx.task then
+                rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping flat text/plain message with unsupported charset (%s)", extract_charset(ct_header))
+            end
+            return false, nil, nil
+        end
+
         if ctx.task then
             rspamd_logger.infox(ctx.task, "OpenSigWeave: Upgrading flat text/plain message to multipart/alternative.")
         end
-        local decoded = decode_payload(raw_body, cte_header)
+        local working = utf8_body
         if ctx.flags.trim_whitespace then
-            decoded = decoded:gsub("^[%s\r\n]+", ""):gsub("[%s\r\n]+$", "")
+            working = trim_ws(working)
         end
 
-        local spliced_plain = splice_body_logic(decoded, plain_splitters, ctx.plain_sig, false, ctx.is_reply, ctx.flags, ctx.task)
-        local escaped_body = decoded:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub("\r?\n", "<br>\n")
-        local html_body = "<!DOCTYPE html>\n<html>\n<body>\n" .. escaped_body .. "\n</body>\n</html>"
-        local spliced_html = splice_body_logic(html_body, html_splitters, ctx.html_sig, true, ctx.is_reply, ctx.flags, ctx.task)
+        local spliced_plain = splice_body_logic(working, plain_splitters, ctx.plain_sig, false, ctx.is_reply, ctx.flags, ctx.task)
+        local working_for_html = working
+        if ctx.flags.strip_device_signatures then
+            working_for_html = strip_mobile_signoffs(working_for_html, false)
+            if ctx.flags.trim_whitespace then
+                working_for_html = trim_ws(working_for_html)
+            end
+        end
+        local escaped_body = normalize_crlf(working_for_html):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub("\r\n", "<br>\r\n")
+        local html_body = "<!DOCTYPE html>\r\n<html>\r\n<body>\r\n" .. escaped_body .. "\r\n</body>\r\n</html>"
+        local html_flags = { trim_whitespace = ctx.flags.trim_whitespace, strip_device_signatures = false }
+        local spliced_html = splice_body_logic(html_body, html_splitters, ctx.html_sig, true, ctx.is_reply, html_flags, ctx.task)
 
         local boundary = "----OpenSigWeaveAlt" .. rspamd_util.random_hex(12)
-        local qp_plain = encode_qp_payload(spliced_plain):gsub("[%s\r\n]+$", "")
-        local qp_html = encode_qp_payload(spliced_html):gsub("[%s\r\n]+$", "")
+        local qp_plain = encode_qp_payload(spliced_plain)
+        local qp_html = encode_qp_payload(spliced_html)
 
         local new_multipart_body = "--" .. boundary .. "\r\n" ..
             'Content-Type: text/plain; charset="utf-8"\r\n' ..
@@ -523,49 +1086,114 @@ local function transform_message(raw_headers, raw_body, ct_header, cte_header, c
         local new_headers_str, had_mime_ver = rewrite_top_headers(raw_headers, new_ct, "7bit", true)
         local add_headers = {
             ['Content-Type'] = { value = new_ct, order = 1 },
-            ['Content-Transfer-Encoding'] = { value = '7bit', order = 1 }
+            ['Content-Transfer-Encoding'] = { value = '7bit', order = 1 },
+            ['X-OpenSigWeave-Injected'] = { value = '1', order = 1 },
         }
         if not had_mime_ver then
             add_headers['MIME-Version'] = { value = '1.0', order = 1 }
         end
 
         return true, new_headers_str .. "\r\n\r\n" .. new_multipart_body, {
-            remove_headers = { ['Content-Type'] = 0, ['Content-Transfer-Encoding'] = 0 },
+            remove_headers = { ['Content-Type'] = 0, ['Content-Transfer-Encoding'] = 0, ['Content-Length'] = 0, ['X-OpenSigWeave-Injected'] = 0 },
             add_headers = add_headers
         }
     elseif is_flat_html then
-        local decoded = decode_payload(raw_body, cte_header)
-        local spliced_html = splice_body_logic(decoded, html_splitters, ctx.html_sig, true, ctx.is_reply, ctx.flags, ctx.task)
-        local qp_html = encode_qp_payload(spliced_html):gsub("[%s\r\n]+$", "")
+        local decoded, dec_ok = decode_payload(raw_body, cte_header)
+        if not dec_ok then
+            if ctx.task then
+                rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping flat text/html message after %s decode failure", cte_header)
+            end
+            return false, nil, nil
+        end
+        local utf8_body, cs_ok = transcode_to_utf8(decoded, extract_charset(ct_header))
+        if not cs_ok then
+            if ctx.task then
+                rspamd_logger.warnx(ctx.task, "OpenSigWeave: skipping flat text/html message with unsupported charset (%s)", extract_charset(ct_header))
+            end
+            return false, nil, nil
+        end
+
+        local spliced_html = splice_body_logic(utf8_body, html_splitters, ctx.html_sig, true, ctx.is_reply, ctx.flags, ctx.task)
+        local qp_html = encode_qp_payload(spliced_html)
         local new_ct = 'text/html; charset="utf-8"'
         local new_headers_str, had_mime_ver = rewrite_top_headers(raw_headers, new_ct, "quoted-printable", true)
         local add_headers = {
             ['Content-Type'] = { value = new_ct, order = 1 },
-            ['Content-Transfer-Encoding'] = { value = 'quoted-printable', order = 1 }
+            ['Content-Transfer-Encoding'] = { value = 'quoted-printable', order = 1 },
+            ['X-OpenSigWeave-Injected'] = { value = '1', order = 1 },
         }
         if not had_mime_ver then
             add_headers['MIME-Version'] = { value = '1.0', order = 1 }
         end
 
         return true, new_headers_str .. "\r\n\r\n" .. qp_html .. "\r\n", {
-            remove_headers = { ['Content-Type'] = 0, ['Content-Transfer-Encoding'] = 0 },
+            remove_headers = { ['Content-Type'] = 0, ['Content-Transfer-Encoding'] = 0, ['Content-Length'] = 0, ['X-OpenSigWeave-Injected'] = 0 },
             add_headers = add_headers
         }
     elseif is_multipart then
+        if ct_lower:find("multipart/signed", 1, true)
+            or ct_lower:find("multipart/encrypted", 1, true)
+            or ct_lower:find("multipart/report", 1, true)
+            or ct_lower:find("multipart/digest", 1, true)
+        then
+            return false, nil, nil
+        end
         local boundary = extract_boundary(ct_header)
         if not boundary then
             return false, nil, nil
         end
         local state = { html_done = false, plain_done = false, modified = false }
-        local updated_body = process_multipart_body(raw_body, boundary, ctx, state)
+        local updated_body = process_multipart_body(raw_body, boundary, ctx, state, ct_lower)
         if not state.modified then
             return false, nil, nil
         end
-        local new_headers_str = raw_headers:gsub("\r?\n*$", "")
-        return true, new_headers_str .. "\r\n\r\n" .. updated_body, nil
+        local new_headers_str = rewrite_top_headers(raw_headers, nil, nil, false)
+        return true, new_headers_str .. "\r\n\r\n" .. updated_body, {
+            remove_headers = { ['Content-Length'] = 0, ['X-OpenSigWeave-Injected'] = 0 },
+            add_headers = { ['X-OpenSigWeave-Injected'] = { value = '1', order = 1 } },
+        }
     end
 
     return false, nil, nil
+end
+
+local function has_disallowed_mime_structure(task, top_ct_lower)
+    if top_ct_lower:find("multipart/signed", 1, true)
+        or top_ct_lower:find("multipart/encrypted", 1, true)
+        or top_ct_lower:find("application/pkcs7", 1, true)
+        or top_ct_lower:find("application/pgp", 1, true)
+        or top_ct_lower:find("multipart/report", 1, true)
+        or top_ct_lower:find("multipart/digest", 1, true)
+        or top_ct_lower:find("text/calendar", 1, true)
+        or top_ct_lower:find("application/ics", 1, true)
+    then
+        return true
+    end
+
+    if task.get_parts then
+        local ok, parts = pcall(task.get_parts, task)
+        if ok and type(parts) == "table" then
+            for _, p in ipairs(parts) do
+                if p and p.get_type then
+                    local tok, t1, t2 = pcall(p.get_type, p)
+                    if tok and t1 and t2 then
+                        local full_type = ascii_lower(tostring(t1) .. "/" .. tostring(t2))
+                        if full_type == "text/calendar"
+                            or full_type == "application/ics"
+                            or full_type == "multipart/signed"
+                            or full_type == "multipart/encrypted"
+                            or full_type == "multipart/report"
+                            or full_type:find("^application/pkcs7")
+                            or full_type:find("^application/pgp")
+                        then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
 end
 
 local function inject_signature(task)
@@ -581,28 +1209,47 @@ local function inject_signature(task)
         return false
     end
 
+    -- Duplicate-injection guard
+    local already_injected = task:get_header_raw("X-OpenSigWeave-Injected")
+    if already_injected and trim_ws(tostring(already_injected)) ~= "" then
+        return false
+    end
+
+    -- Automated, list, and bulk mail suppression
     local auto_sub = task:get_header_raw("Auto-Submitted")
     if auto_sub then
-        local val = tostring(auto_sub):lower():gsub("^%s+", ""):gsub("%s+$", "")
+        local val = trim_ws(ascii_lower(tostring(auto_sub)))
         if val ~= "" and val ~= "no" then
+            return false
+        end
+    end
+    local list_id = task:get_header_raw("List-Id")
+    if list_id and trim_ws(tostring(list_id)) ~= "" then
+        return false
+    end
+    local precedence = task:get_header_raw("Precedence")
+    if precedence then
+        local pv = trim_ws(ascii_lower(tostring(precedence)))
+        if pv == "bulk" or pv == "list" or pv == "junk" or pv == "auto_reply" or pv == "auto-reply" then
+            return false
+        end
+    end
+    local auto_supp = task:get_header_raw("X-Auto-Response-Suppress")
+    if auto_supp then
+        local sv = ascii_lower(tostring(auto_supp))
+        if sv:find("oof", 1, true) or sv:find("all", 1, true) or sv:find("auto", 1, true) then
             return false
         end
     end
 
     local ct_raw = task:get_header_raw("Content-Type")
     local ct_header = ct_raw and tostring(ct_raw) or ""
-    local ct_lower = ct_header:lower()
-    if ct_lower:find("multipart/signed", 1, true)
-        or ct_lower:find("multipart/encrypted", 1, true)
-        or ct_lower:find("application/pkcs7", 1, true)
-        or ct_lower:find("application/pgp", 1, true)
-        or ct_lower:find("multipart/report", 1, true)
-        or ct_lower:find("text/calendar", 1, true)
-    then
+    local ct_lower = ascii_lower(ct_header)
+    if has_disallowed_mime_structure(task, ct_lower) then
         return false
     end
 
-    local sender_email = tostring(envfrom[1].addr):lower()
+    local sender_email = ascii_lower(tostring(envfrom[1].addr))
     local is_reply = (task:get_header_raw("in-reply-to") ~= nil or task:get_header_raw("references") ~= nil)
 
     local function apply_payload(data)
@@ -718,13 +1365,23 @@ if rspamd_config then
 end
 
 return {
+    ascii_lower = ascii_lower,
+    normalize_crlf = normalize_crlf,
     url_encode = url_encode,
+    extract_charset = extract_charset,
+    transcode_to_utf8 = transcode_to_utf8,
+    decode_payload = decode_payload,
+    encode_qp_payload = encode_qp_payload,
     fallback_html_to_plain = fallback_html_to_plain,
     clean_trailing_html = clean_trailing_html,
     clean_trailing_plain = clean_trailing_plain,
+    strip_mobile_signoffs = strip_mobile_signoffs,
+    find_html_split_pos = find_html_split_pos,
+    find_plain_split_pos = find_plain_split_pos,
     extract_boundary = extract_boundary,
     splice_body_logic = splice_body_logic,
     transform_message = transform_message,
+    inject_signature = inject_signature,
     html_splitters = html_splitters,
     plain_splitters = plain_splitters,
 }

@@ -1840,3 +1840,215 @@ def test_rate_limiting_returns_429_and_retry_after(app_client) -> None:
         assert int(blocked.headers["Retry-After"]) >= 1
     finally:
         app.state.rate_limiter.reset()
+
+
+def test_get_running_commit_reads_git_head_without_git_in_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from updates import get_running_commit
+
+    sha_loose = "1234567890abcdef1234567890abcdef12345678"
+    sha_packed = "fedcba0987654321fedcba0987654321fedcba09"
+    sha_detach = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    monkeypatch.setenv("PATH", "")
+
+    # 1. Loose branch ref
+    repo1 = tmp_path / "repo_loose"
+    (repo1 / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo1 / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo1 / ".git" / "refs" / "heads" / "main").write_text(sha_loose + "\n", encoding="utf-8")
+    s1 = build_test_settings(tmp_path / "s1", build_commit="")
+    assert get_running_commit(s1, repo_dir=repo1) == sha_loose
+
+    # 2. Detached HEAD SHA
+    repo2 = tmp_path / "repo_detach"
+    (repo2 / ".git").mkdir(parents=True)
+    (repo2 / ".git" / "HEAD").write_text(sha_detach + "\n", encoding="utf-8")
+    assert get_running_commit(s1, repo_dir=repo2) == sha_detach
+
+    # 3. Packed-refs fallback
+    repo3 = tmp_path / "repo_packed"
+    (repo3 / ".git").mkdir(parents=True)
+    (repo3 / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo3 / ".git" / "packed-refs").write_text(
+        f"# pack-refs\n{sha_packed} refs/heads/main\n",
+        encoding="utf-8",
+    )
+    assert get_running_commit(s1, repo_dir=repo3) == sha_packed
+
+
+def test_plus_address_api_settings_and_resolution(tmp_path: Path) -> None:
+    settings = build_test_settings(tmp_path)
+    app = create_app(settings)
+
+    seen_lookups: list[str] = []
+
+    def ak_handler(request: httpx.Request) -> httpx.Response:
+        email = (request.url.params.get("email") or "").lower()
+        seen_lookups.append(email)
+        if email == "alice@plus.example":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "email": "alice@plus.example",
+                            "name": "Alice Doe",
+                            "attributes": {"title": "Principal Engineer", "phone": "555-1234"},
+                            "groups_obj": [{"name": "signature-users"}],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    with TestClient(app) as client:
+        app.state.authentik_client._client = httpx.AsyncClient(transport=httpx.MockTransport(ak_handler))
+        admin_csrf = set_auth_session(client, email="global@example.com", is_admin=True, is_user=True)
+
+        dom = client.post("/domains/", headers={"X-CSRF-Token": admin_csrf}, json={"domain_name": "plus.example"}).json()
+        assert (
+            client.put(
+                f"/domains/{dom['id']}",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "is_active": True,
+                    "allow_overrides": True,
+                    "inject_on_replies": True,
+                    "trim_whitespace": True,
+                    "strip_device_signatures": False,
+                    "template_html": "<p>{{ title }} | {{ email }}</p>",
+                },
+            ).status_code
+            == 200
+        )
+
+        # Default: plus-address handling is disabled (looks up exact tagged email)
+        seen_lookups.clear()
+        sig_off = client.get(
+            "/api/signature/alice+news@plus.example",
+            headers={"X-Engine-Key": TEST_ENGINE_KEY},
+        )
+        assert sig_off.status_code == 200
+        assert seen_lookups == ["alice+news@plus.example"]
+        assert "Principal Engineer" not in sig_off.json()["html"]
+        assert "alice+news@plus.example" in sig_off.json()["html"]
+
+        # Enable plus-address handling with fallback override and base email in {{ email }}
+        assert (
+            client.put(
+                "/api/admin/settings",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "domain_admin_audit_log_enabled": True,
+                    "upload_max_file_bytes": 1048576,
+                    "upload_max_count_per_user": 0,
+                    "upload_max_user_total_bytes": 10485760,
+                    "upload_max_domain_total_bytes": 52428800,
+                    "plus_address_handling_enabled": True,
+                    "plus_address_fallback_override": True,
+                    "plus_address_preserve_tag_in_email_var": False,
+                },
+            ).status_code
+            == 200
+        )
+
+        seen_lookups.clear()
+        sig_on = client.get(
+            "/api/signature/alice+news@plus.example",
+            headers={"X-Engine-Key": TEST_ENGINE_KEY},
+        )
+        assert sig_on.status_code == 200
+        assert seen_lookups == ["alice@plus.example"]
+        assert "Principal Engineer | alice@plus.example" in sig_on.json()["html"]
+
+        dry = client.post(
+            "/api/admin/dry-run",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={"email": "alice+news@plus.example", "is_reply": False, "bypass_cache": True},
+        )
+        assert dry.status_code == 200
+        dry_data = dry.json()
+        assert dry_data["lookup_email"] == "alice@plus.example"
+        assert dry_data["plus_address_applied"] is True
+
+        # Preserve tag in {{ email }} when enabled
+        assert (
+            client.put(
+                "/api/admin/settings",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "domain_admin_audit_log_enabled": True,
+                    "upload_max_file_bytes": 1048576,
+                    "upload_max_count_per_user": 0,
+                    "upload_max_user_total_bytes": 10485760,
+                    "upload_max_domain_total_bytes": 52428800,
+                    "plus_address_handling_enabled": True,
+                    "plus_address_fallback_override": True,
+                    "plus_address_preserve_tag_in_email_var": True,
+                },
+            ).status_code
+            == 200
+        )
+        sig_tag = client.get(
+            "/api/signature/alice+tag@plus.example",
+            headers={"X-Engine-Key": TEST_ENGINE_KEY},
+        )
+        assert sig_tag.status_code == 200
+        assert "Principal Engineer | alice+tag@plus.example" in sig_tag.json()["html"]
+
+        # Base override + kill switch honored when fallback enabled, bypassed when fallback disabled
+        user_csrf = set_auth_session(client, email="alice@plus.example", is_admin=False, is_user=True)
+        assert (
+            client.post(
+                "/api/my-signature",
+                headers={"X-CSRF-Token": user_csrf},
+                json={"html_content": "<p>Base Override</p>", "is_disabled": False},
+            ).status_code
+            == 200
+        )
+        sig_fallback = client.get(
+            "/api/signature/alice+work@plus.example",
+            headers={"X-Engine-Key": TEST_ENGINE_KEY},
+        )
+        assert "Base Override" in sig_fallback.json()["html"]
+
+        # Specific +tag override takes precedence over base override
+        admin_csrf = set_auth_session(client, email="global@example.com", is_admin=True, is_user=True)
+        assert (
+            client.post(
+                "/api/admin/overrides",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={"user_email": "alice+vip@plus.example", "html_content": "<p>VIP Override</p>", "is_disabled": False},
+            ).status_code
+            in (200, 201)
+        )
+        sig_vip = client.get(
+            "/api/signature/alice+vip@plus.example",
+            headers={"X-Engine-Key": TEST_ENGINE_KEY},
+        )
+        assert "VIP Override" in sig_vip.json()["html"]
+
+        # Turn off fallback_override: non-overridden +work falls back to domain master template
+        assert (
+            client.put(
+                "/api/admin/settings",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "domain_admin_audit_log_enabled": True,
+                    "upload_max_file_bytes": 1048576,
+                    "upload_max_count_per_user": 0,
+                    "upload_max_user_total_bytes": 10485760,
+                    "upload_max_domain_total_bytes": 52428800,
+                    "plus_address_handling_enabled": True,
+                    "plus_address_fallback_override": False,
+                    "plus_address_preserve_tag_in_email_var": False,
+                },
+            ).status_code
+            == 200
+        )
+        sig_no_fb = client.get(
+            "/api/signature/alice+work@plus.example",
+            headers={"X-Engine-Key": TEST_ENGINE_KEY},
+        )
+        assert "Principal Engineer" in sig_no_fb.json()["html"]
+        assert "Base Override" not in sig_no_fb.json()["html"]

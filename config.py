@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 GITHUB_REPO = "TylerHats/OpenSigWeave"
 MIN_SECRET_KEY_LENGTH = 32
 _BASE_DIR = Path(__file__).resolve().parent

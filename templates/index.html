@@ -849,6 +849,30 @@
                             </div>
                         </label>
 
+                        <div class="bg-gray-900 p-3.5 rounded-lg border border-gray-700 space-y-3">
+                            <label class="flex items-center cursor-pointer">
+                                <div class="relative">
+                                    <input type="checkbox" class="sr-only" x-model="sysSettings.plus_address_handling_enabled">
+                                    <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="sysSettings.plus_address_handling_enabled ? 'bg-blue-500' : 'bg-gray-700'"></div>
+                                    <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition transform" :class="sysSettings.plus_address_handling_enabled ? 'translate-x-4' : ''"></div>
+                                </div>
+                                <div class="ml-3">
+                                    <div class="text-sm font-medium text-gray-200">Resolve Plus-Addressed Senders (<code>user+tag@domain</code>)</div>
+                                    <div class="text-xs text-gray-400">Look up Authentik attributes using the base mailbox address when sending from a tagged subaddress.</div>
+                                </div>
+                            </label>
+                            <div x-show="sysSettings.plus_address_handling_enabled" class="pl-13 space-y-2 border-t border-gray-800 pt-2.5">
+                                <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                                    <input type="checkbox" x-model="sysSettings.plus_address_fallback_override" class="rounded border-gray-600 bg-gray-800 text-blue-500">
+                                    <span>Fall back to base address override &amp; kill switch if no exact <code>+tag</code> override exists</span>
+                                </label>
+                                <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                                    <input type="checkbox" x-model="sysSettings.plus_address_preserve_tag_in_email_var" class="rounded border-gray-600 bg-gray-800 text-blue-500">
+                                    <span>Keep <code>+tag</code> in compiled <code>&#123;&#123; email &#125;&#125;</code> signature variable (otherwise displays base address)</span>
+                                </label>
+                            </div>
+                        </div>
+
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                             <div>
                                 <label class="block text-xs text-gray-400 mb-1">Max Single Upload Size (MB)</label>

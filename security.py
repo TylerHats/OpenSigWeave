@@ -288,6 +288,20 @@ def normalize_email(email: str) -> str:
     return cleaned
 
 
+def strip_plus_address(email: str) -> tuple[str, bool]:
+    """Return (base_email, was_stripped) by stripping a +tag subaddress from local-part."""
+    cleaned = (email or "").strip().lower()
+    if "@" not in cleaned:
+        return cleaned, False
+    local, domain = cleaned.rsplit("@", 1)
+    if "+" not in local:
+        return cleaned, False
+    base_local = local.split("+", 1)[0]
+    if not base_local or not domain:
+        return cleaned, False
+    return f"{base_local}@{domain}", True
+
+
 def validate_hex_color(color: Optional[str], default: str = "#60a5fa") -> str:
     """Validate CSS hex color string."""
     if not color or not isinstance(color, str):

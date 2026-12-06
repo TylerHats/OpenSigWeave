@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.1.0" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/Release-v3.1.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.1.1" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -42,8 +42,8 @@ flowchart LR
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers & attachments), flat `text/plain` → `multipart/alternative` upgrades, flat `text/html` injection, S/MIME & PGP skipping, inline reply placement, mobile sign-off stripping, and whitespace normalization. |
-| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
+| **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers, `multipart/digest`, and inline/named attachments), flat `text/plain` → `multipart/alternative` upgrades, flat `text/html` injection, UTF-8 charset transcoding (CP1252/ISO-8859-1) & CRLF normalization, nested S/MIME, PGP & calendar invite skipping, inline reply placement with duplicate guards, automated/list suppression, mobile sign-off stripping, and O(1) tail whitespace normalization. |
+| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), API-side **plus-address (`user+tag@domain`) subaddress handling**, and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
 | **Domain Governance & Footers** | Per-domain **Domain-Wide Footers** appended below signatures (or standalone) that honor user kill switches; strict `allow_overrides` enforcement (`set_by_admin` overrides remain supported); per-user kill switches for service accounts (`noreply@`, `billing@`). |
 | **Security Hardening** | **Three-tier RBAC** (Global Admins, Scoped Domain Admins, Multi-Signature Delegated Users), CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews, strict CSP with self-hosted Quill 2 & Alpine.js, `SECRET_KEY` enforcement, constant-time `X-Engine-Key` checks, AES-256-GCM encrypted UI settings, sliding-window rate limits, CSV formula-injection escaping, and verified Authentik TLS. |
 | **Access Control & Delegation** | **Global-Admin-only Access Control** lets one Authentik SSO user manage delegated individual email signatures via dropdown and/or act as a scoped Domain Admin for specific domains, with live Authentik email/group verification and flagged/disabled Global Admin protection. |
@@ -55,11 +55,10 @@ flowchart LR
 
 ## 📧 Supported Mail Clients (Inline Reply Injection)
 
-New outbound messages are supported across **all** mail clients. When **Enable Experimental Reply Injection** is active on a domain, the Lua engine detects reply chain markers and injects signatures above quoted history for:
+New outbound messages are supported across **all** mail clients, with automatic duplicate-injection (`X-OpenSigWeave-Injected`), bulk/mailing-list (`List-Id`, `Precedence`, `Auto-Submitted`, `X-Auto-Response-Suppress`), and calendar invite (`text/calendar`) guards. When **Enable Experimental Reply Injection** is active on a domain, the Lua engine detects structural quote containers and bounded multi-language attributions (`On ... wrote:`, `Am ... schrieb:`, `Le ... a écrit:`, `El ... escribió:`, `Il ... ha scritto:`, `Op ... schreef:`, `Em ... escreveu:`) to inject signatures cleanly above quoted history for:
 
-* **Verified Clients:** Thunderbird (Desktop & Mobile), SOGo (Mailcow default), Roundcube, Horde, and Nextcloud Mail.
-* **Pattern Supported (Best-Effort):** Microsoft Outlook (Classic, New, OWA, iOS/Android), Apple Mail (macOS, iOS, iPadOS), Gmail (Web & Mobile), Yahoo Mail, and Open-Xchange.
-* *Fallback Safety:* Replies from unrecognized formats skip inline splitting and append cleanly at the bottom of the email body.
+* **Verified / Structural Pattern Supported:** Thunderbird (Desktop & Mobile), SOGo (Mailcow default), Roundcube, Nextcloud Mail, Horde, Microsoft Outlook (Classic Desktop, New Outlook, OWA/Office 365, Mac, iOS/Android), Apple Mail (macOS, iOS, iPadOS with attribution backtracking), Gmail (Web & Mobile — `.gmail_quote`, `.gmail_quote_container`, `.gmail_attr`), Proton Mail (`.protonmail_quote`, `.proton-quoted`), Yahoo/AOL Mail (`.yahoo_quoted`), Zoho Mail (`.zm_quote`, `.zmail_extra`), Zimbra, Fastmail, Spark, BlueMail, FairEmail, K-9 Mail, eM Client, Mailspring, Mailbird, and Open-Xchange.
+* *Fallback Safety:* Unrecognized reply formats, decode failures, and unsupported non-UTF-8 charsets never corrupt or bounce mail—inline splitting skips safely to the message bottom or leaves the MIME part unmodified.
 
 ---
 
@@ -76,7 +75,7 @@ New outbound messages are supported across **all** mail clients. When **Enable E
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.1.0`).
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.1.1`).
 
 1. **Generate required secrets and create `.env`:**
    ```bash
@@ -198,7 +197,7 @@ Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/
    WorkingDirectory=/opt/OpenSigWeave
    EnvironmentFile=/opt/OpenSigWeave/.env
    Environment="DATA_DIR=/var/lib/opensigweave"
-   Environment="PATH=/opt/OpenSigWeave/venv/bin"
+   Environment="PATH=/opt/OpenSigWeave/venv/bin:/usr/local/bin:/usr/bin:/bin"
    ExecStart=/opt/OpenSigWeave/venv/bin/uvicorn main:app --host 127.0.0.1 --port 8085 --proxy-headers --forwarded-allow-ips="127.0.0.1"
    Restart=always
    RestartSec=3
@@ -336,11 +335,12 @@ server {
 
 ---
 
-## 🔄 Upgrading to v3.1.0
+## 🔄 Upgrading to v3.1.1 / v3.1.0
 
 1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema v4 (`delegated_access`, `asset_domains`, `app_settings`, asset metadata/edit params, and extended indexes) without data loss.
-2. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/` and auto-synced Mailcow Lua files keep `messagebus:syslog` ownership.
-3. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.1.0` (or `:latest`).
+2. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
+3. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
+4. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.1.1` (or `:latest`).
 
 ---
 

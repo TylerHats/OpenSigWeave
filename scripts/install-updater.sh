@@ -55,6 +55,7 @@ mkdir -p "${DROPIN_DIR}"
 cat >"${DROPIN_DIR}/10-branding-rw.conf" <<EOF
 [Service]
 ReadWritePaths=${DATA_DIR} ${BRANDING_DIR}
+Environment="PATH=${APP_DIR}/venv/bin:/usr/local/bin:/usr/bin:/bin"
 EOF
 chmod 644 "${DROPIN_DIR}/10-branding-rw.conf"
 

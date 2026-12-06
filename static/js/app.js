@@ -1515,7 +1515,12 @@
             brandingState: { has_logo: false, has_favicon: false, app_name: "OpenSigWeave", app_color: "#60a5fa", writable: true, branding_dir: "" },
             appNameInput: "OpenSigWeave",
             appColorInput: "#60a5fa",
-            sysSettings: { domain_admin_audit_log_enabled: true },
+            sysSettings: {
+                domain_admin_audit_log_enabled: true,
+                plus_address_handling_enabled: false,
+                plus_address_fallback_override: true,
+                plus_address_preserve_tag_in_email_var: false,
+            },
             quotaForm: { maxFileMb: 1, maxUserCount: 0, maxUserTotalMb: 10, maxDomainTotalMb: 50 },
             savingText: false,
             savingSys: false,
@@ -1632,6 +1637,9 @@
                 try {
                     const payload = {
                         domain_admin_audit_log_enabled: Boolean(this.sysSettings.domain_admin_audit_log_enabled),
+                        plus_address_handling_enabled: Boolean(this.sysSettings.plus_address_handling_enabled),
+                        plus_address_fallback_override: Boolean(this.sysSettings.plus_address_fallback_override),
+                        plus_address_preserve_tag_in_email_var: Boolean(this.sysSettings.plus_address_preserve_tag_in_email_var),
                         upload_max_file_bytes: Math.round(Number(this.quotaForm.maxFileMb || 1) * 1024 * 1024),
                         upload_max_count_per_user: Math.max(0, Math.round(Number(this.quotaForm.maxUserCount || 0))),
                         upload_max_user_total_bytes: Math.round(Number(this.quotaForm.maxUserTotalMb || 10) * 1024 * 1024),
@@ -2050,10 +2058,19 @@
                             if (sRes.ok) {
                                 const data = await sRes.json();
                                 this.status = data;
-                                if (!data.execution || !data.execution.running) {
+                                const execInfo = data.execution || {};
+                                const execState = String(execInfo.state || "").toLowerCase();
+                                const stillRunning = Boolean(execInfo.pending || execState === "running" || execState === "queued");
+                                if (!stillRunning) {
                                     this.pollingRestart = false;
-                                    this.updateCompleted = true;
-                                    this.updatePollMessage = `Update finished (${data.current_version || "ready"}). Reload the portal to load updated UI assets.`;
+                                    if (execState === "failed" || execState === "rolled_back") {
+                                        this.updateCompleted = false;
+                                        this.updatePollMessage = execInfo.message || "Update failed or rolled back. Check updater logs.";
+                                        notify(this.updatePollMessage, "error");
+                                    } else {
+                                        this.updateCompleted = true;
+                                        this.updatePollMessage = execInfo.message || `Update finished (${data.current_version || "ready"}). Reload the portal to load updated UI assets.`;
+                                    }
                                     return;
                                 }
                             }

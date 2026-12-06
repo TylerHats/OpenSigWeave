@@ -90,6 +90,7 @@ from security import (
     require_global_admin,
     require_portal_user,
     sanitize_signature_html,
+    strip_plus_address,
     validate_custom_attributes,
     validate_git_ref,
     validate_hex_color,
@@ -195,6 +196,9 @@ class GlobalSettingsPayload(BaseModel):
     upload_max_count_per_user: int
     upload_max_user_total_bytes: int
     upload_max_domain_total_bytes: int
+    plus_address_handling_enabled: bool = False
+    plus_address_fallback_override: bool = True
+    plus_address_preserve_tag_in_email_var: bool = False
 
 
 class DelegatedUserPayload(BaseModel):
@@ -2447,20 +2451,20 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         assert_domain_access(ctx, domain_name=domain_part)
 
         def _load():
-            d = db.query(DomainDB).filter(DomainDB.domain_name == domain_part).first()
-            o = db.query(UserOverrideDB).filter(UserOverrideDB.user_email == norm_email).first()
-            return d, o
+            return _resolve_signature_target(db, norm_email)
 
-        domain_obj, override_obj = await anyio.to_thread.run_sync(_load)
+        domain_obj, override_obj, lookup_email, display_email, plus_applied = await anyio.to_thread.run_sync(_load)
         custom_attrs = parse_custom_attributes(domain_obj)
 
         ak_client: AuthentikClient = application.state.authentik_client
-        lookup = await ak_client.fetch_user(norm_email, bypass_cache=req.bypass_cache)
-        variables = extract_template_variables(norm_email, lookup.user_data, custom_attrs, fallback_first_name=True)
+        lookup = await ak_client.fetch_user(lookup_email, bypass_cache=req.bypass_cache)
+        variables = extract_template_variables(display_email, lookup.user_data, custom_attrs, fallback_first_name=True)
 
         compiled = compile_signature_bundle(domain_obj, override_obj, variables, is_reply=req.is_reply)
         return {
             "email": norm_email,
+            "lookup_email": lookup_email,
+            "plus_address_applied": plus_applied,
             "domain_name": domain_part,
             "domain_found": domain_obj is not None,
             "authentik_status": lookup.status,
@@ -3191,6 +3195,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "upload_max_count_per_user": setting_int(cfg, "upload_max_count_per_user", 0, minimum=0),
             "upload_max_user_total_bytes": setting_int(cfg, "upload_max_user_total_bytes", 10_485_760, minimum=65536),
             "upload_max_domain_total_bytes": setting_int(cfg, "upload_max_domain_total_bytes", 52_428_800, minimum=65536),
+            "plus_address_handling_enabled": setting_bool(cfg, "plus_address_handling_enabled", False),
+            "plus_address_fallback_override": setting_bool(cfg, "plus_address_fallback_override", True),
+            "plus_address_preserve_tag_in_email_var": setting_bool(cfg, "plus_address_preserve_tag_in_email_var", False),
             "authentik_url_configured": bool(settings.authentik_url),
             "authentik_token_configured": ak_client.is_configured,
             "authentik_token_source": token_source,
@@ -3265,6 +3272,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "upload_max_count_per_user": str(payload.upload_max_count_per_user),
             "upload_max_user_total_bytes": str(payload.upload_max_user_total_bytes),
             "upload_max_domain_total_bytes": str(payload.upload_max_domain_total_bytes),
+            "plus_address_handling_enabled": "true" if payload.plus_address_handling_enabled else "false",
+            "plus_address_fallback_override": "true" if payload.plus_address_fallback_override else "false",
+            "plus_address_preserve_tag_in_email_var": "true" if payload.plus_address_preserve_tag_in_email_var else "false",
         }
         set_app_settings(db, updates)
         _record_audit(
@@ -3281,6 +3291,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "upload_max_count_per_user": payload.upload_max_count_per_user,
             "upload_max_user_total_bytes": payload.upload_max_user_total_bytes,
             "upload_max_domain_total_bytes": payload.upload_max_domain_total_bytes,
+            "plus_address_handling_enabled": payload.plus_address_handling_enabled,
+            "plus_address_fallback_override": payload.plus_address_fallback_override,
+            "plus_address_preserve_tag_in_email_var": payload.plus_address_preserve_tag_in_email_var,
         }
 
     # --- Global Admin Only: Backups, Encrypted Export, Schedule & Restore ---
@@ -3672,6 +3685,30 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     # ==========================================
     # THE RSPAMD COMPILATION ENGINE
     # ==========================================
+    def _resolve_signature_target(
+        db: Session,
+        norm_email: str,
+    ) -> tuple[Optional[DomainDB], Optional[UserOverrideDB], str, str, bool]:
+        """Resolve DomainDB, effective UserOverrideDB, Authentik lookup email, and display email."""
+        domain_part = norm_email.split("@")[-1]
+        domain_obj = db.query(DomainDB).filter(DomainDB.domain_name == domain_part).first()
+        override_obj = db.query(UserOverrideDB).filter(UserOverrideDB.user_email == norm_email).first()
+
+        cfg = get_app_settings(db)
+        plus_enabled = setting_bool(cfg, "plus_address_handling_enabled", False)
+        fallback_override = setting_bool(cfg, "plus_address_fallback_override", True)
+        preserve_tag = setting_bool(cfg, "plus_address_preserve_tag_in_email_var", False)
+
+        base_email, stripped = strip_plus_address(norm_email)
+        if plus_enabled and stripped:
+            if override_obj is None and fallback_override:
+                override_obj = db.query(UserOverrideDB).filter(UserOverrideDB.user_email == base_email).first()
+            lookup_email = base_email
+            display_email = norm_email if preserve_tag else base_email
+            return domain_obj, override_obj, lookup_email, display_email, True
+
+        return domain_obj, override_obj, norm_email, norm_email, False
+
     @application.get("/api/signature/{email}")
     async def get_rspamd_signature(
         email: str,
@@ -3684,14 +3721,10 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-        domain_part = norm_email.split("@")[-1]
-
         def _query_policy():
-            d = db.query(DomainDB).filter(DomainDB.domain_name == domain_part).first()
-            o = db.query(UserOverrideDB).filter(UserOverrideDB.user_email == norm_email).first()
-            return d, o
+            return _resolve_signature_target(db, norm_email)
 
-        domain_obj, override_obj = await anyio.to_thread.run_sync(_query_policy)
+        domain_obj, override_obj, lookup_email, display_email, _plus_applied = await anyio.to_thread.run_sync(_query_policy)
 
         should_compile, source, main_raw, footer_raw, footer_enabled = select_delivery_templates(
             domain_obj,
@@ -3709,8 +3742,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         custom_attrs = parse_custom_attributes(domain_obj)
         ak_client: AuthentikClient = application.state.authentik_client
-        lookup = await ak_client.fetch_user(norm_email)
-        variables = extract_template_variables(norm_email, lookup.user_data, custom_attrs, fallback_first_name=True)
+        lookup = await ak_client.fetch_user(lookup_email)
+        variables = extract_template_variables(display_email, lookup.user_data, custom_attrs, fallback_first_name=True)
 
         compiled = render_combined_parts(
             main_raw=main_raw,

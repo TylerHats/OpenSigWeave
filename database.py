@@ -31,6 +31,9 @@ DEFAULT_APP_SETTINGS: dict[str, str] = {
     "backup_last_run_at": "",
     "update_channel": "stable",  # stable | alpha
     "authentik_api_token_enc": "",
+    "plus_address_handling_enabled": "false",
+    "plus_address_fallback_override": "true",
+    "plus_address_preserve_tag_in_email_var": "false",
 }
 
 Base = declarative_base()

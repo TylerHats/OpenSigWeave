@@ -156,10 +156,12 @@ fi
 mkdir -p "$BRANDING_DIR" "${DATA_DIR}/assets" "${DATA_DIR}/backups"
 chown -R "${APP_USER}:${APP_USER}" "$BRANDING_DIR" "$DATA_DIR"
 chmod 750 "$BRANDING_DIR" "${DATA_DIR}"
-chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
 if [[ -f "${APP_DIR}/.env" ]]; then
     chown "root:${APP_USER}" "${APP_DIR}/.env"
     chmod 640 "${APP_DIR}/.env"
+fi
+if [[ -f "${APP_DIR}/scripts/opensigweave-update.sh" ]]; then
+    install -m 755 -o root -g root "${APP_DIR}/scripts/opensigweave-update.sh" /usr/local/sbin/opensigweave-update.sh
 fi
 
 DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
@@ -167,6 +169,7 @@ mkdir -p "${DROPIN_DIR}"
 cat >"${DROPIN_DIR}/10-branding-rw.conf" <<EOF
 [Service]
 ReadWritePaths=${DATA_DIR} ${BRANDING_DIR}
+Environment="PATH=${APP_DIR}/venv/bin:/usr/local/bin:/usr/bin:/bin"
 EOF
 chmod 644 "${DROPIN_DIR}/10-branding-rw.conf"
 systemctl daemon-reload
@@ -203,7 +206,7 @@ if [[ -n "$NEW_LUA_HASH" && "$NEW_LUA_HASH" != "$PREV_LUA_HASH" ]]; then
         DEST_LUA="${MAILCOW_DIR}/data/conf/rspamd/plugins.d/opensigweave.lua"
         if [[ -d "$(dirname "$DEST_LUA")" ]]; then
             if [[ -f "$DEST_LUA" ]]; then
-                cp -a "$DEST_LUA" "${DEST_LUA}.bak.$(date -u +%Y%m%d%H%M%S)"
+                cp -a "$DEST_LUA" "${DATA_DIR}/backups/opensigweave.lua.bak.$(date -u +%Y%m%d%H%M%S)"
             fi
             cp "${APP_DIR}/rspamd/opensigweave.lua" "$DEST_LUA"
             chown messagebus:syslog "$DEST_LUA" 2>/dev/null || true

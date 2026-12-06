@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -52,14 +53,74 @@ def is_newer_semver(candidate_tag: str, current_version: str) -> bool:
     return False
 
 
+def _read_git_head_sha(repo_dir: Path) -> str:
+    """Resolve current commit SHA directly from .git/HEAD without spawning git."""
+    dot_git = repo_dir / ".git"
+    git_dir: Optional[Path] = None
+    if dot_git.is_dir():
+        git_dir = dot_git
+    elif dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+            if first_line.lower().startswith("gitdir:"):
+                raw_path = first_line.split(":", 1)[1].strip()
+                cand = Path(raw_path)
+                git_dir = cand if cand.is_absolute() else (repo_dir / cand).resolve()
+        except Exception:
+            git_dir = None
+    if not git_dir or not git_dir.is_dir():
+        return ""
+
+    head_file = git_dir / "HEAD"
+    if not head_file.is_file():
+        return ""
+    try:
+        head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+
+    if re.match(r"^[0-9a-fA-F]{40}$", head_text):
+        return head_text.lower()
+
+    if head_text.lower().startswith("ref:"):
+        ref_name = head_text.split(":", 1)[1].strip()
+        if not ref_name or ".." in ref_name or ref_name.startswith("/"):
+            return ""
+        ref_path = git_dir / ref_name
+        if ref_path.is_file():
+            try:
+                sha = ref_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if re.match(r"^[0-9a-fA-F]{40}$", sha):
+                    return sha.lower()
+            except Exception:
+                pass
+        packed_refs = git_dir / "packed-refs"
+        if packed_refs.is_file():
+            try:
+                for line in packed_refs.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#") or stripped.startswith("^"):
+                        continue
+                    parts = stripped.split(None, 1)
+                    if len(parts) == 2 and parts[1].strip() == ref_name and re.match(r"^[0-9a-fA-F]{40}$", parts[0]):
+                        return parts[0].lower()
+            except Exception:
+                pass
+    return ""
+
+
 def get_running_commit(settings: Settings, repo_dir: Path = _BASE_DIR) -> str:
     """Return current running commit SHA from build metadata or local .git checkout."""
     if settings.build_commit and re.match(r"^[0-9a-fA-F]{7,40}$", settings.build_commit):
         return settings.build_commit.lower()
+    direct_sha = _read_git_head_sha(repo_dir)
+    if direct_sha:
+        return direct_sha
     if (repo_dir / ".git").exists():
+        git_bin = shutil.which("git") or "/usr/bin/git"
         try:
             proc = subprocess.run(
-                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                [git_bin, "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
                 timeout=3,
