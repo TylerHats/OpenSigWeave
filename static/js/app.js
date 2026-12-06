@@ -201,16 +201,34 @@
                 app_color: "#60a5fa",
             },
             manageableEmails: bootstrap.manageableEmails || [],
+            userEmail: bootstrap.userEmail || "",
             activeTargetEmail: bootstrap.activeTargetEmail || bootstrap.userEmail || "",
             get activeTargetDomain() {
                 const parts = (this.activeTargetEmail || "").split("@");
                 return parts.length === 2 ? parts[1] : "";
+            },
+            get isViewingPrimaryEmail() {
+                return (this.activeTargetEmail || "").trim().toLowerCase() === (this.userEmail || "").trim().toLowerCase();
+            },
+            get profileBadgeLabel() {
+                if (this.profileSource === "local") return "Local";
+                if (this.profileSource === "authentik") return "Authentik";
+                return "Unverified";
             },
             canEdit: Boolean(bootstrap.canEdit),
             lockReason: bootstrap.lockReason || "",
             canUploadPersonalAssets: Boolean(bootstrap.canUploadPersonalAssets),
             profile: bootstrap.userData || {},
             customAttrs: bootstrap.customAttrs || [],
+            profileSource: bootstrap.profileSource || "authentik",
+            authentikStatus: bootstrap.authentikStatus || "session",
+            localProfileEditable: Boolean(bootstrap.localProfileEditable),
+            hasLocalProfile: Boolean(bootstrap.hasLocalProfile),
+            localProfileInactive: Boolean(bootstrap.localProfileInactive),
+            localProfile: bootstrap.localProfile || { exists: false, first_name: "", last_name: "", title: "", phone: "", custom_attributes: {} },
+            localProfileModalOpen: false,
+            localProfileSaving: false,
+            localProfileForm: { first_name: "", last_name: "", title: "", phone: "", custom_attributes: {} },
             defaultPreviewSrcdoc: buildPreviewSrcdoc(bootstrap.defaultTemplateHtml || "", false),
             defaultIncludesFooter: Boolean(bootstrap.defaultIncludesFooter),
 
@@ -259,12 +277,20 @@
             applySignatureState(data) {
                 if (!data) return;
                 this.activeTargetEmail = data.target_email || this.activeTargetEmail;
-                this.canEdit = Boolean(data.can_edit);
-                this.lockReason = data.lock_reason || "";
+                if (typeof data.can_edit === "boolean") this.canEdit = Boolean(data.can_edit);
+                if (typeof data.lock_reason === "string") this.lockReason = data.lock_reason;
                 this.profile = data.variables || this.profile;
-                this.customAttrs = data.custom_attributes || [];
-                this.defaultPreviewSrcdoc = buildPreviewSrcdoc(data.default_template_html || "", false);
-                this.defaultIncludesFooter = Boolean(data.default_includes_footer);
+                this.customAttrs = data.custom_attributes || this.customAttrs;
+                if (data.profile_source) this.profileSource = data.profile_source;
+                if (data.authentik_status || data.status) this.authentikStatus = data.authentik_status || data.status;
+                if (typeof data.local_profile_editable === "boolean") this.localProfileEditable = data.local_profile_editable;
+                if (typeof data.has_local_profile === "boolean") this.hasLocalProfile = data.has_local_profile;
+                if (typeof data.local_profile_inactive === "boolean") this.localProfileInactive = data.local_profile_inactive;
+                if (data.local_profile) this.localProfile = data.local_profile;
+                if (data.default_template_html !== undefined) {
+                    this.defaultPreviewSrcdoc = buildPreviewSrcdoc(data.default_template_html || "", false);
+                    this.defaultIncludesFooter = Boolean(data.default_includes_footer);
+                }
                 if (userQuill) {
                     if (this.canEdit) userQuill.enable();
                     else userQuill.disable();
@@ -359,18 +385,78 @@
                     });
                     if (res.ok) {
                         const data = await res.json();
-                        this.profile = data.variables || this.profile;
-                        this.customAttrs = data.custom_attributes || this.customAttrs;
-                        if (data.default_template_html) {
-                            this.defaultPreviewSrcdoc = buildPreviewSrcdoc(data.default_template_html, false);
-                            this.defaultIncludesFooter = Boolean(data.default_includes_footer);
-                        }
-                        notify("Profile attributes refreshed from Authentik.");
+                        this.applySignatureState(data);
+                        notify(data.profile_source === "local" ? "Loaded local fallback profile attributes." : "Profile attributes refreshed from Authentik.");
                     } else {
                         notify("Failed to refresh profile.", "error");
                     }
                 } finally {
                     this.refreshingProfile = false;
+                }
+            },
+
+            openLocalProfileModal() {
+                const src = (this.localProfile && this.localProfile.exists) ? this.localProfile : {};
+                const customMap = {};
+                for (const attr of (this.customAttrs || [])) {
+                    customMap[attr.key] = (src.custom_attributes && src.custom_attributes[attr.key] !== undefined)
+                        ? src.custom_attributes[attr.key]
+                        : (this.profile[attr.key] || "");
+                }
+                this.localProfileForm = {
+                    first_name: src.exists ? (src.first_name || "") : "",
+                    last_name: src.exists ? (src.last_name || "") : "",
+                    title: src.exists ? (src.title || "") : (this.profile.title || ""),
+                    phone: src.exists ? (src.phone || "") : (this.profile.phone || ""),
+                    custom_attributes: customMap,
+                };
+                this.localProfileModalOpen = true;
+            },
+
+            async saveLocalProfile() {
+                this.localProfileSaving = true;
+                try {
+                    const res = await apiFetch("/api/local-profile", {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            target_email: this.activeTargetEmail,
+                            first_name: this.localProfileForm.first_name || "",
+                            last_name: this.localProfileForm.last_name || "",
+                            title: this.localProfileForm.title || "",
+                            phone: this.localProfileForm.phone || "",
+                            custom_attributes: this.localProfileForm.custom_attributes || {},
+                        }),
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.applySignatureState(data);
+                        this.localProfileModalOpen = false;
+                        notify("Local fallback profile saved!");
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to save local profile."), "error");
+                    }
+                } finally {
+                    this.localProfileSaving = false;
+                }
+            },
+
+            async clearLocalProfile() {
+                this.localProfileSaving = true;
+                try {
+                    const res = await apiFetch(`/api/local-profile?email=${encodeURIComponent(this.activeTargetEmail)}`, {
+                        method: "DELETE",
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.applySignatureState(data);
+                        this.localProfileModalOpen = false;
+                        notify("Local profile cleared.");
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to clear local profile."), "error");
+                    }
+                } finally {
+                    this.localProfileSaving = false;
                 }
             },
         };

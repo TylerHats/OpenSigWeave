@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.1.1"><img src="https://img.shields.io/badge/Release-v3.1.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.1.1" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/Release-v3.2.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.2.0" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -43,10 +43,10 @@ flowchart LR
 | Area | Capabilities |
 | :--- | :--- |
 | **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers, `multipart/digest`, and inline/named attachments), flat `text/plain` → `multipart/alternative` upgrades, flat `text/html` injection, UTF-8 charset transcoding (CP1252/ISO-8859-1) & CRLF normalization, nested S/MIME, PGP & calendar invite skipping, inline reply placement with duplicate guards, automated/list suppression, mobile sign-off stripping, and O(1) tail whitespace normalization. |
-| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), API-side **plus-address (`user+tag@domain`) subaddress handling**, and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
+| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), **Local Fallback Profiles** for shared/non-Authentik mailboxes (auto-deactivated if later created in Authentik), API-side **plus-address (`user+tag@domain`) subaddress handling**, and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
 | **Domain Governance & Footers** | Per-domain **Domain-Wide Footers** appended below signatures (or standalone) that honor user kill switches; strict `allow_overrides` enforcement (`set_by_admin` overrides remain supported); per-user kill switches for service accounts (`noreply@`, `billing@`). |
 | **Security Hardening** | **Three-tier RBAC** (Global Admins, Scoped Domain Admins, Multi-Signature Delegated Users), CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews, strict CSP with self-hosted Quill 2 & Alpine.js, `SECRET_KEY` enforcement, constant-time `X-Engine-Key` checks, AES-256-GCM encrypted UI settings, sliding-window rate limits, CSV formula-injection escaping, and verified Authentik TLS. |
-| **Access Control & Delegation** | **Global-Admin-only Access Control** lets one Authentik SSO user manage delegated individual email signatures via dropdown and/or act as a scoped Domain Admin for specific domains, with live Authentik email/group verification and flagged/disabled Global Admin protection. |
+| **Access Control & Delegation** | **Global-Admin-only Access Control** lets one Authentik SSO user manage delegated individual email signatures via dropdown and/or act as a scoped Domain Admin for specific domains, with live Authentik email/group verification, `Authentik` / `Local` profile badges, and flagged/disabled Global Admin protection. |
 | **Assets, Branding & Crop Editor** | Scoped image bins (**Personal**, **Domain**, **Global**) with configurable upload/storage quotas, **UI Branding Editor** (App Name, Color, Logo, Favicon), EXIF stripping, **Non-Destructive Crop / Rotate / Flip / Resize Modal** (with dark/light transparency checkerboards & signature width presets), **In-Use Deletion Warnings**, and Global Admin **Orphan Asset Cleanup**. |
 | **Backups & Self-Updates** | WAL-safe SQLite + asset + branding snapshots, automated backup scheduler with retention pruning, pre-restore **Archive Inspector**, opt-in **AES-256-GCM encrypted exports** including `.env`, hardened archive restore, and built-in **Stable / Alpha Self-Updates** with live restart polling, systemd `ReadWritePaths` handling, and Mailcow `opensigweave.lua` change alerts / auto-sync. |
 | **Operations & Diagnostics** | **Test Lookup (Dry Run)** simulator, **Template Revision History** with one-click rollback, domain-filtered & searchable **Audit Log** with CSV/JSON export (toggleable for Domain Admins), `/healthz` endpoint, UI-configurable Authentik API token, and automatic SQLite schema migrations. |
@@ -75,7 +75,7 @@ New outbound messages are supported across **all** mail clients, with automatic 
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.1.1`).
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.2.0`).
 
 1. **Generate required secrets and create `.env`:**
    ```bash
@@ -335,12 +335,13 @@ server {
 
 ---
 
-## 🔄 Upgrading to v3.1.1 / v3.1.0
+## 🔄 Upgrading to v3.2.0
 
-1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema v4 (`delegated_access`, `asset_domains`, `app_settings`, asset metadata/edit params, and extended indexes) without data loss.
-2. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
-3. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
-4. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.1.1` (or `:latest`).
+1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema **v5** (`delegated_access`, `asset_domains`, `app_settings`, `local_profiles`, asset metadata/edit params, and extended indexes) without data loss.
+2. **Local Fallback Profiles (Non-Authentik Delegated Mailboxes):** Delegated/role addresses verified as absent from Authentik automatically show a `Local` badge and **Edit Local Profile** modal even when `allow_overrides` is disabled on the domain. If an address is later created in Authentik, Authentik takes priority and the dormant local profile automatically deactivates. Delegated accounts that exist in Authentik hide the profile edit button to avoid confusion.
+3. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
+4. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
+5. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.2.0` (or `:latest`).
 
 ---
 

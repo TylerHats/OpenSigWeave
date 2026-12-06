@@ -2052,3 +2052,219 @@ def test_plus_address_api_settings_and_resolution(tmp_path: Path) -> None:
         )
         assert "Principal Engineer" in sig_no_fb.json()["html"]
         assert "Base Override" not in sig_no_fb.json()["html"]
+
+
+def test_local_fallback_profiles_and_authentik_auto_deactivation(tmp_path: Path) -> None:
+    ak_directory: dict[str, dict[str, Any]] = {
+        "delegate@local.example": {
+            "email": "delegate@local.example",
+            "name": "Delegate Owner",
+            "attributes": {"title": "Owner", "phone": "555-0001"},
+            "groups_obj": [{"name": "signature-users"}],
+        },
+        "inak@local.example": {
+            "email": "inak@local.example",
+            "name": "In Authentik",
+            "attributes": {"title": "AK Manager", "phone": "555-0002", "department": "Finance"},
+            "groups_obj": [{"name": "signature-users"}],
+        },
+    }
+    fail_mode = {"error_email": ""}
+
+    def ak_handler(request: httpx.Request) -> httpx.Response:
+        email = (request.url.params.get("email") or "").lower()
+        if fail_mode["error_email"] and email == fail_mode["error_email"]:
+            return httpx.Response(500, json={"detail": "Directory temporarily unavailable"})
+        rec = ak_directory.get(email)
+        return httpx.Response(200, json={"results": [rec] if rec else []})
+
+    settings = build_test_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        app.state.authentik_client._client = httpx.AsyncClient(transport=httpx.MockTransport(ak_handler))
+        admin_csrf = set_auth_session(client, email="global@example.com", is_admin=True, is_user=True)
+
+        dom = client.post("/domains/", headers={"X-CSRF-Token": admin_csrf}, json={"domain_name": "local.example"}).json()
+        assert (
+            client.put(
+                f"/domains/{dom['id']}",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "is_active": True,
+                    "allow_overrides": False,
+                    "inject_on_replies": True,
+                    "trim_whitespace": True,
+                    "strip_device_signatures": False,
+                    "template_html": "<p>{{ first_name }} {{ last_name }} | {{ title }} | {{ phone }} | {{ department }}</p>",
+                    "custom_attributes": [{"key": "department", "authentik_attr": "department", "label": "Department"}],
+                },
+            ).status_code
+            == 200
+        )
+
+        assert (
+            client.post(
+                "/api/admin/access-control",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "email": "delegate@local.example",
+                    "domain_ids": [],
+                    "signature_emails": ["office@local.example", "inak@local.example"],
+                },
+            ).status_code
+            in (200, 201)
+        )
+
+        # Unrelated user cannot view or mutate local profile
+        stranger_csrf = set_auth_session(client, email="stranger@local.example", is_admin=False, is_user=True)
+        assert client.get("/api/local-profile", params={"email": "office@local.example"}).status_code == 403
+        assert (
+            client.put(
+                "/api/local-profile",
+                headers={"X-CSRF-Token": stranger_csrf},
+                json={"target_email": "office@local.example", "title": "Hacked"},
+            ).status_code
+            == 403
+        )
+
+        # Delegated user checks profile sources across primary, Authentik-backed delegated, and non-Authentik delegated
+        del_csrf = set_auth_session(
+            client,
+            email="delegate@local.example",
+            is_admin=False,
+            is_user=True,
+            name="Delegate Owner",
+            attributes={"title": "Owner", "phone": "555-0001"},
+        )
+        home = client.get("/")
+        assert home.status_code == 200
+        assert not re.search(r"\bon(?:click|load|error|change|submit)=", home.text, re.IGNORECASE)
+        assert "profileBadgeLabel" in home.text
+
+        inak_state = client.get("/api/my-signature", params={"email": "inak@local.example"}).json()
+        assert inak_state["can_edit"] is False
+        assert inak_state["profile_source"] == "authentik"
+        assert inak_state["local_profile_editable"] is False
+
+        office_state = client.get("/api/my-signature", params={"email": "office@local.example"}).json()
+        assert office_state["can_edit"] is False  # allow_overrides=False still blocks raw HTML override
+        assert office_state["profile_source"] == "local"
+        assert office_state["authentik_status"] == "not_found"
+        assert office_state["local_profile_editable"] is True
+
+        # Saving local profile works even with allow_overrides=False; also check XSS escaping in rendered template
+        save_res = client.put(
+            "/api/local-profile",
+            headers={"X-CSRF-Token": del_csrf},
+            json={
+                "target_email": "office@local.example",
+                "first_name": "Office",
+                "last_name": "Desk",
+                "title": "<script>Front</script> Coordinator",
+                "phone": "555-9999",
+                "custom_attributes": {"department": "Operations", "ignored_extra": "nope"},
+            },
+        )
+        assert save_res.status_code == 200
+        saved_state = save_res.json()
+        assert saved_state["profile_source"] == "local"
+        assert saved_state["has_local_profile"] is True
+        assert saved_state["variables"]["first_name"] == "Office"
+        assert saved_state["variables"]["last_name"] == "Desk"
+        assert saved_state["variables"]["department"] == "Operations"
+        assert "&lt;script&gt;Front&lt;/script&gt;" in saved_state["default_template_html"]
+        assert "<script>" not in saved_state["default_template_html"]
+
+        # Personal preview & gateway Rspamd API use local fallback values cleanly
+        prev = client.post(
+            "/api/preview",
+            headers={"X-CSRF-Token": del_csrf},
+            json={"mode": "personal", "target_email": "office@local.example", "html_content": ""},
+        )
+        assert prev.status_code == 200
+        assert "Operations" in prev.json()["html"]
+
+        gw_local = client.get("/api/signature/office@local.example", headers={"X-Engine-Key": TEST_ENGINE_KEY})
+        assert gw_local.status_code == 200
+        assert "Office Desk | &lt;script&gt;Front&lt;/script&gt; Coordinator | 555-9999 | Operations" in gw_local.json()["html"]
+
+        admin_csrf = set_auth_session(client, email="global@example.com", is_admin=True, is_user=True)
+        dry_local = client.post(
+            "/api/admin/dry-run",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={"email": "office@local.example", "bypass_cache": True},
+        ).json()
+        assert dry_local["profile_source"] == "local"
+        assert dry_local["has_local_profile"] is True
+        assert dry_local["local_profile_inactive"] is False
+
+        # Reject saving local profile for an address that ALREADY exists in Authentik
+        del_csrf = set_auth_session(client, email="delegate@local.example", is_admin=False, is_user=True)
+        assert (
+            client.put(
+                "/api/local-profile",
+                headers={"X-CSRF-Token": del_csrf},
+                json={"target_email": "inak@local.example", "title": "Should Fail"},
+            ).status_code
+            == 409
+        )
+
+        # Simulate office@local.example later being added to Authentik -> auto-deactivates local profile!
+        ak_directory["office@local.example"] = {
+            "email": "office@local.example",
+            "name": "Authentik Office",
+            "attributes": {"title": "Authentik Director", "phone": "555-1111", "department": "HQ"},
+            "groups_obj": [{"name": "signature-users"}],
+        }
+        app.state.authentik_client.invalidate("office@local.example")
+
+        gw_ak = client.get("/api/signature/office@local.example", headers={"X-Engine-Key": TEST_ENGINE_KEY})
+        assert gw_ak.status_code == 200
+        assert "Authentik Director" in gw_ak.json()["html"]
+        assert "Coordinator" not in gw_ak.json()["html"]
+
+        ref_ak = client.post(
+            "/api/refresh-profile",
+            headers={"X-CSRF-Token": del_csrf},
+            json={"target_email": "office@local.example"},
+        ).json()
+        assert ref_ak["profile_source"] == "authentik"
+        assert ref_ak["local_profile_editable"] is False
+        assert ref_ak["local_profile_inactive"] is True
+        assert ref_ak["has_local_profile"] is True
+
+        # Saving while active in Authentik now returns 409; deleting dormant row works cleanly
+        assert (
+            client.put(
+                "/api/local-profile",
+                headers={"X-CSRF-Token": del_csrf},
+                json={"target_email": "office@local.example", "title": "Blocked"},
+            ).status_code
+            == 409
+        )
+        del_local_res = client.delete(
+            "/api/local-profile",
+            headers={"X-CSRF-Token": del_csrf},
+            params={"email": "office@local.example"},
+        )
+        assert del_local_res.status_code == 200
+        assert del_local_res.json()["has_local_profile"] is False
+
+        # Transient Authentik 500 error returns 503 on PUT /api/local-profile and does not report editable local fallback
+        fail_mode["error_email"] = "outage@local.example"
+        admin_csrf = set_auth_session(client, email="global@example.com", is_admin=True, is_user=True)
+        assert (
+            client.put(
+                "/api/local-profile",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={"target_email": "outage@local.example", "title": "Nope"},
+            ).status_code
+            == 503
+        )
+        dry_err = client.post(
+            "/api/admin/dry-run",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={"email": "outage@local.example", "bypass_cache": True},
+        ).json()
+        assert dry_err["profile_source"] == "unavailable"

@@ -49,13 +49,16 @@ from database import (
     DelegatedUserDomainDB,
     DelegatedUserSignatureDB,
     DomainDB,
+    LocalProfileDB,
     TemplateRevisionDB,
     UserOverrideDB,
     create_db_engine,
     create_session_factory,
     get_app_settings,
     parse_custom_attributes,
+    parse_local_profile_custom_attrs,
     serialize_domain,
+    serialize_local_profile,
     serialize_override,
     set_app_settings,
     setting_bool,
@@ -221,6 +224,15 @@ class CropRectPayload(BaseModel):
     y: int
     w: int
     h: int
+
+
+class LocalProfilePayload(BaseModel):
+    target_email: str
+    first_name: str = ""
+    last_name: str = ""
+    title: str = ""
+    phone: str = ""
+    custom_attributes: dict[str, str] = Field(default_factory=dict)
 
 
 class AssetEditPayload(BaseModel):
@@ -738,6 +750,94 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 headers={"Retry-After": str(retry_after)},
             )
 
+    def _clean_profile_text(value: Optional[str], max_len: int = 160) -> str:
+        cleaned = re.sub(r"[\x00-\x1f\x7f]", "", str(value or "")).strip()
+        return cleaned[:max_len]
+
+    def _assert_local_profile_access(ctx: AccessContext, raw_email: str) -> str:
+        try:
+            norm = normalize_email(raw_email)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if ctx.is_global_admin:
+            return norm
+        domain_part = norm.split("@")[-1]
+        if domain_part in ctx.admin_domain_names or norm in ctx.manageable_signature_emails:
+            return norm
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to view or edit local profile attributes for this address.",
+        )
+
+    async def _resolve_profile_attributes(
+        db: Session,
+        ak_client: AuthentikClient,
+        *,
+        lookup_email: str,
+        display_email: str,
+        custom_attrs: list[dict[str, str]],
+        session_fallback_record: Optional[dict[str, Any]] = None,
+        bypass_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve Authentik attributes with LocalProfileDB fallback strictly when absent from Authentik."""
+        local_profile = await anyio.to_thread.run_sync(
+            lambda: db.query(LocalProfileDB).filter(LocalProfileDB.email == lookup_email).first()
+        )
+        effective_record: dict[str, Any] = dict(session_fallback_record) if session_fallback_record else {}
+        lookup_status = "session" if session_fallback_record else "unconfigured"
+        ak_user_found = False
+
+        if ak_client.is_configured:
+            if bypass_cache:
+                ak_client.invalidate(lookup_email)
+            lookup = await ak_client.fetch_user(lookup_email, bypass_cache=bypass_cache)
+            lookup_status = lookup.status
+            if lookup.user_data:
+                ak_user_found = True
+                merged_attrs = dict(effective_record.get("attributes") or {})
+                merged_attrs.update(lookup.user_data.get("attributes") or {})
+                effective_record["attributes"] = merged_attrs
+                if lookup.user_data.get("name"):
+                    effective_record["name"] = lookup.user_data["name"]
+
+        local_editable = False
+        local_inactive = False
+        if ak_user_found or session_fallback_record is not None:
+            profile_source = "authentik"
+            local_inactive = local_profile is not None
+            variables = extract_template_variables(display_email, effective_record, custom_attrs, fallback_first_name=True)
+        elif ak_client.is_configured and lookup_status == "not_found":
+            profile_source = "local"
+            local_editable = True
+            variables = extract_template_variables(display_email, {}, custom_attrs, fallback_first_name=True)
+            if local_profile is not None:
+                if local_profile.first_name or local_profile.last_name:
+                    variables["first_name"] = local_profile.first_name or ""
+                    variables["last_name"] = local_profile.last_name or ""
+                if local_profile.title:
+                    variables["title"] = local_profile.title
+                if local_profile.phone:
+                    variables["phone"] = local_profile.phone
+                stored_custom = parse_local_profile_custom_attrs(local_profile)
+                for entry in custom_attrs:
+                    key = entry["key"]
+                    if key in stored_custom:
+                        variables[key] = stored_custom[key]
+        else:
+            profile_source = "unavailable"
+            variables = extract_template_variables(display_email, {}, custom_attrs, fallback_first_name=True)
+
+        return {
+            "variables": variables,
+            "authentik_status": lookup_status,
+            "profile_source": profile_source,
+            "local_profile_editable": local_editable,
+            "has_local_profile": local_profile is not None,
+            "local_profile_inactive": local_inactive,
+            "local_profile": serialize_local_profile(local_profile),
+            "effective_record": effective_record,
+        }
+
     async def _resolve_target_signature_state(
         db: Session,
         user_session: dict[str, Any],
@@ -758,21 +858,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         ak_client: AuthentikClient = application.state.authentik_client
         # Never bleed the logged-in actor's personal Authentik attributes onto a delegated alias email.
-        effective_record: dict[str, Any] = dict(user_session) if target_email == actor_email else {}
-        lookup_status = "session"
-        if ak_client.is_configured:
-            if bypass_cache:
-                ak_client.invalidate(target_email)
-            lookup = await ak_client.fetch_user(target_email, bypass_cache=bypass_cache)
-            lookup_status = lookup.status
-            if lookup.user_data:
-                merged_attrs = dict(effective_record.get("attributes") or {})
-                merged_attrs.update(lookup.user_data.get("attributes") or {})
-                effective_record["attributes"] = merged_attrs
-                if lookup.user_data.get("name"):
-                    effective_record["name"] = lookup.user_data["name"]
-
-        variables = extract_template_variables(target_email, effective_record, custom_attrs, fallback_first_name=True)
+        session_fallback = dict(user_session) if target_email == actor_email else None
+        resolved = await _resolve_profile_attributes(
+            db,
+            ak_client,
+            lookup_email=target_email,
+            display_email=target_email,
+            custom_attrs=custom_attrs,
+            session_fallback_record=session_fallback,
+            bypass_cache=bypass_cache,
+        )
+        variables = resolved["variables"]
         variables["domain_name"] = domain_part
         can_edit, lock_reason = _compute_edit_lock(domain_obj, override_obj)
         footer_active = bool(
@@ -818,8 +914,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "default_includes_footer": default_includes_footer,
             "variables": variables,
             "custom_attributes": custom_var_items,
-            "authentik_status": lookup_status,
-            "effective_record": effective_record,
+            "authentik_status": resolved["authentik_status"],
+            "profile_source": resolved["profile_source"],
+            "local_profile_editable": resolved["local_profile_editable"],
+            "has_local_profile": resolved["has_local_profile"],
+            "local_profile_inactive": resolved["local_profile_inactive"],
+            "local_profile": resolved["local_profile"],
+            "effective_record": resolved["effective_record"],
         }
 
     # --- Safe Branding & Public Asset Serving ---
@@ -1044,6 +1145,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "canUploadPersonalAssets": can_upload_personal,
             "userData": sig_state["variables"],
             "customAttrs": sig_state["custom_attributes"],
+            "profileSource": sig_state["profile_source"],
+            "authentikStatus": sig_state["authentik_status"],
+            "localProfileEditable": sig_state["local_profile_editable"],
+            "hasLocalProfile": sig_state["has_local_profile"],
+            "localProfileInactive": sig_state["local_profile_inactive"],
+            "localProfile": sig_state["local_profile"],
             "domainRegistered": sig_state["domain_registered"],
             "domainActive": sig_state["domain_active"],
             "footerEnabled": sig_state["footer_enabled"],
@@ -1105,6 +1212,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "footer_enabled": state["footer_enabled"],
             "default_template_html": state["default_template_html"],
             "default_includes_footer": state["default_includes_footer"],
+            "authentik_status": state["authentik_status"],
+            "profile_source": state["profile_source"],
+            "local_profile_editable": state["local_profile_editable"],
+            "has_local_profile": state["has_local_profile"],
+            "local_profile_inactive": state["local_profile_inactive"],
+            "local_profile": state["local_profile"],
         }
 
     @application.post("/api/my-signature")
@@ -1225,6 +1338,186 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "custom_attributes": state["custom_attributes"],
             "default_template_html": state["default_template_html"],
             "default_includes_footer": state["default_includes_footer"],
+            "profile_source": state["profile_source"],
+            "local_profile_editable": state["local_profile_editable"],
+            "has_local_profile": state["has_local_profile"],
+            "local_profile_inactive": state["local_profile_inactive"],
+            "local_profile": state["local_profile"],
+        }
+
+    @application.get("/api/local-profile")
+    async def get_local_profile_endpoint(
+        email: Optional[str] = Query(None),
+        ctx: AccessContext = Depends(get_access_ctx),
+        db: Session = Depends(get_db),
+    ):
+        target_email = _assert_local_profile_access(ctx, email or ctx.email)
+        domain_part = target_email.split("@")[-1]
+        domain_obj = await anyio.to_thread.run_sync(
+            lambda: db.query(DomainDB).filter(DomainDB.domain_name == domain_part).first()
+        )
+        custom_attrs = parse_custom_attributes(domain_obj)
+        ak_client: AuthentikClient = application.state.authentik_client
+        session_fallback = dict(ctx.user) if target_email == ctx.email else None
+        resolved = await _resolve_profile_attributes(
+            db,
+            ak_client,
+            lookup_email=target_email,
+            display_email=target_email,
+            custom_attrs=custom_attrs,
+            session_fallback_record=session_fallback,
+        )
+        return {
+            "target_email": target_email,
+            "profile_source": resolved["profile_source"],
+            "authentik_status": resolved["authentik_status"],
+            "local_profile_editable": resolved["local_profile_editable"],
+            "has_local_profile": resolved["has_local_profile"],
+            "local_profile_inactive": resolved["local_profile_inactive"],
+            "local_profile": resolved["local_profile"],
+            "variables": resolved["variables"],
+        }
+
+    @application.put("/api/local-profile")
+    async def upsert_local_profile_endpoint(
+        payload: LocalProfilePayload,
+        ctx: AccessContext = Depends(get_access_ctx),
+        _csrf: None = Depends(verify_csrf),
+        db: Session = Depends(get_db),
+    ):
+        target_email = _assert_local_profile_access(ctx, payload.target_email)
+        if target_email == ctx.email:
+            raise HTTPException(
+                status_code=400,
+                detail="Primary SSO accounts should be updated directly in Authentik.",
+            )
+
+        ak_client: AuthentikClient = application.state.authentik_client
+        if not ak_client.is_configured:
+            raise HTTPException(
+                status_code=400,
+                detail="Authentik API must be configured to verify that this address is absent from Authentik before saving a local profile.",
+            )
+
+        ak_client.invalidate(target_email)
+        lookup = await ak_client.fetch_user(target_email, bypass_cache=True)
+        if lookup.user_data is not None or lookup.status in {"live", "cache_hit", "stale_fallback"}:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email exists in Authentik and must be managed via Authentik attributes.",
+            )
+        if lookup.status != "not_found":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to reach Authentik API to verify whether this address exists in Authentik.",
+            )
+
+        domain_part = target_email.split("@")[-1]
+
+        def _save_local() -> None:
+            dom = db.query(DomainDB).filter(DomainDB.domain_name == domain_part).first()
+            allowed_keys = {entry["key"] for entry in parse_custom_attributes(dom)}
+            cleaned_custom = {
+                str(k): _clean_profile_text(v, 240)
+                for k, v in (payload.custom_attributes or {}).items()
+                if str(k) in allowed_keys and _clean_profile_text(v, 240) != ""
+            }
+            now = utc_now_iso()
+            row = db.query(LocalProfileDB).filter(LocalProfileDB.email == target_email).first()
+            first_name = _clean_profile_text(payload.first_name, 120)
+            last_name = _clean_profile_text(payload.last_name, 120)
+            title = _clean_profile_text(payload.title, 160)
+            phone = _clean_profile_text(payload.phone, 80)
+
+            if row:
+                row.first_name = first_name
+                row.last_name = last_name
+                row.title = title
+                row.phone = phone
+                row.custom_attributes_json = json.dumps(cleaned_custom, sort_keys=True)
+                row.updated_by = ctx.email
+                row.updated_at = now
+            else:
+                db.add(
+                    LocalProfileDB(
+                        email=target_email,
+                        first_name=first_name,
+                        last_name=last_name,
+                        title=title,
+                        phone=phone,
+                        custom_attributes_json=json.dumps(cleaned_custom, sort_keys=True),
+                        updated_by=ctx.email,
+                        updated_at=now,
+                    )
+                )
+
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="local_profile.save",
+                target=target_email,
+                domain_name=domain_part,
+                details={"custom_keys": sorted(cleaned_custom.keys())},
+            )
+            db.commit()
+
+        await anyio.to_thread.run_sync(_save_local)
+        state = await _resolve_target_signature_state(db, ctx.user, ctx.email, target_email, bypass_cache=False)
+        return {
+            "status": "saved",
+            "target_email": state["target_email"],
+            "variables": state["variables"],
+            "custom_attributes": state["custom_attributes"],
+            "default_template_html": state["default_template_html"],
+            "default_includes_footer": state["default_includes_footer"],
+            "authentik_status": state["authentik_status"],
+            "profile_source": state["profile_source"],
+            "local_profile_editable": state["local_profile_editable"],
+            "has_local_profile": state["has_local_profile"],
+            "local_profile_inactive": state["local_profile_inactive"],
+            "local_profile": state["local_profile"],
+        }
+
+    @application.delete("/api/local-profile")
+    async def delete_local_profile_endpoint(
+        email: str = Query(...),
+        ctx: AccessContext = Depends(get_access_ctx),
+        _csrf: None = Depends(verify_csrf),
+        db: Session = Depends(get_db),
+    ):
+        target_email = _assert_local_profile_access(ctx, email)
+        domain_part = target_email.split("@")[-1]
+
+        def _delete_local() -> bool:
+            row = db.query(LocalProfileDB).filter(LocalProfileDB.email == target_email).first()
+            if not row:
+                return False
+            db.delete(row)
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="local_profile.delete",
+                target=target_email,
+                domain_name=domain_part,
+            )
+            db.commit()
+            return True
+
+        deleted = await anyio.to_thread.run_sync(_delete_local)
+        state = await _resolve_target_signature_state(db, ctx.user, ctx.email, target_email, bypass_cache=False)
+        return {
+            "status": "deleted" if deleted else "not_found",
+            "target_email": state["target_email"],
+            "variables": state["variables"],
+            "custom_attributes": state["custom_attributes"],
+            "default_template_html": state["default_template_html"],
+            "default_includes_footer": state["default_includes_footer"],
+            "authentik_status": state["authentik_status"],
+            "profile_source": state["profile_source"],
+            "local_profile_editable": state["local_profile_editable"],
+            "has_local_profile": state["has_local_profile"],
+            "local_profile_inactive": state["local_profile_inactive"],
+            "local_profile": state["local_profile"],
         }
 
     @application.post("/api/sanitize")
@@ -1295,18 +1588,16 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             custom_attrs = parse_custom_attributes(domain_obj)
 
         ak_client: AuthentikClient = application.state.authentik_client
-        lookup = await ak_client.fetch_user(target_email) if ak_client.is_configured else None
-        user_record: dict[str, Any] = dict(ctx.user) if target_email == ctx.email else {}
-        if lookup and lookup.user_data:
-            merged = dict(user_record.get("attributes") or {})
-            merged.update(lookup.user_data.get("attributes") or {})
-            user_record = {
-                "name": lookup.user_data.get("name") or user_record.get("name", ""),
-                "email": target_email,
-                "attributes": merged,
-            }
-
-        variables = extract_template_variables(target_email, user_record, custom_attrs, fallback_first_name=True)
+        session_fallback = dict(ctx.user) if target_email == ctx.email else None
+        resolved_prof = await _resolve_profile_attributes(
+            db,
+            ak_client,
+            lookup_email=target_email,
+            display_email=target_email,
+            custom_attrs=custom_attrs,
+            session_fallback_record=session_fallback,
+        )
+        variables = resolved_prof["variables"]
         variables["domain_name"] = target_domain_name
 
         if mode == "admin_user" and req.is_disabled:
@@ -2457,8 +2748,15 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         custom_attrs = parse_custom_attributes(domain_obj)
 
         ak_client: AuthentikClient = application.state.authentik_client
-        lookup = await ak_client.fetch_user(lookup_email, bypass_cache=req.bypass_cache)
-        variables = extract_template_variables(display_email, lookup.user_data, custom_attrs, fallback_first_name=True)
+        resolved_prof = await _resolve_profile_attributes(
+            db,
+            ak_client,
+            lookup_email=lookup_email,
+            display_email=display_email,
+            custom_attrs=custom_attrs,
+            bypass_cache=req.bypass_cache,
+        )
+        variables = resolved_prof["variables"]
 
         compiled = compile_signature_bundle(domain_obj, override_obj, variables, is_reply=req.is_reply)
         return {
@@ -2467,7 +2765,10 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "plus_address_applied": plus_applied,
             "domain_name": domain_part,
             "domain_found": domain_obj is not None,
-            "authentik_status": lookup.status,
+            "authentik_status": resolved_prof["authentik_status"],
+            "profile_source": resolved_prof["profile_source"],
+            "has_local_profile": resolved_prof["has_local_profile"],
+            "local_profile_inactive": resolved_prof["local_profile_inactive"],
             "resolved_variables": variables,
             "custom_attributes": custom_attrs,
             "policy": {
@@ -3742,8 +4043,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         custom_attrs = parse_custom_attributes(domain_obj)
         ak_client: AuthentikClient = application.state.authentik_client
-        lookup = await ak_client.fetch_user(lookup_email)
-        variables = extract_template_variables(display_email, lookup.user_data, custom_attrs, fallback_first_name=True)
+        resolved_prof = await _resolve_profile_attributes(
+            db,
+            ak_client,
+            lookup_email=lookup_email,
+            display_email=display_email,
+            custom_attrs=custom_attrs,
+        )
+        variables = resolved_prof["variables"]
 
         compiled = render_combined_parts(
             main_raw=main_raw,

@@ -192,6 +192,22 @@ class DelegatedUserSignatureDB(Base):
     target_email = Column(String, index=True, nullable=False)
 
 
+class LocalProfileDB(Base):
+    """Fallback profile attributes for addresses absent from Authentik directory."""
+
+    __tablename__ = "local_profiles"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, index=True, nullable=False)
+    first_name = Column(String, default="", nullable=False)
+    last_name = Column(String, default="", nullable=False)
+    title = Column(String, default="", nullable=False)
+    phone = Column(String, default="", nullable=False)
+    custom_attributes_json = Column(Text, default="{}", nullable=False)
+    updated_by = Column(String, default="", nullable=False)
+    updated_at = Column(String, default=utc_now_iso, nullable=False)
+
+
 def create_db_engine(database_url: str) -> Engine:
     """Create SQLAlchemy engine with SQLite WAL mode and concurrency PRAGMAs."""
     is_sqlite = database_url.startswith("sqlite")
@@ -290,6 +306,46 @@ def parse_custom_attributes(domain_obj: Optional[DomainDB]) -> list[dict[str, st
                 }
             )
     return cleaned
+
+
+def parse_local_profile_custom_attrs(profile: Optional[LocalProfileDB]) -> dict[str, str]:
+    """Safely deserialize custom attribute overrides from LocalProfileDB."""
+    if not profile or not getattr(profile, "custom_attributes_json", None):
+        return {}
+    try:
+        parsed = json.loads(profile.custom_attributes_json)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if k and v is not None}
+
+
+def serialize_local_profile(profile: Optional[LocalProfileDB]) -> dict[str, Any]:
+    """Serialize LocalProfileDB (or return empty structure when unset)."""
+    if not profile:
+        return {
+            "exists": False,
+            "email": "",
+            "first_name": "",
+            "last_name": "",
+            "title": "",
+            "phone": "",
+            "custom_attributes": {},
+            "updated_by": "",
+            "updated_at": "",
+        }
+    return {
+        "exists": True,
+        "email": profile.email,
+        "first_name": profile.first_name or "",
+        "last_name": profile.last_name or "",
+        "title": profile.title or "",
+        "phone": profile.phone or "",
+        "custom_attributes": parse_local_profile_custom_attrs(profile),
+        "updated_by": profile.updated_by or "",
+        "updated_at": profile.updated_at or "",
+    }
 
 
 def serialize_domain(domain_obj: DomainDB) -> dict[str, Any]:

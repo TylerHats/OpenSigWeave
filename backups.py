@@ -517,6 +517,7 @@ def inspect_backup_archive(
             override_count = _count("user_overrides")
             asset_count = _count("assets")
             delegated_user_count = _count("delegated_users")
+            local_profile_count = _count("local_profiles")
         finally:
             conn.close()
 
@@ -539,6 +540,7 @@ def inspect_backup_archive(
             "override_count": override_count,
             "asset_count": asset_count,
             "delegated_user_count": delegated_user_count,
+            "local_profile_count": local_profile_count,
             "branding_files": branding_files,
             "branding_writable": is_branding_dir_writable(settings.branding_dir),
         }

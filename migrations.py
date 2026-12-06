@@ -12,7 +12,7 @@ from database import Base, utc_now_iso
 
 logger = logging.getLogger("opensigweave.migrations")
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 def _get_table_columns(conn: Connection, table_name: str) -> set[str]:
@@ -159,11 +159,34 @@ def _migration_4_v3_1_schema(conn: Connection) -> None:
         conn.execute(text("UPDATE assets SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"))
 
 
+def _migration_5_add_local_profiles(conn: Connection) -> None:
+    """Create local_profiles fallback table and index if absent."""
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS local_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                first_name TEXT NOT NULL DEFAULT '',
+                last_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '',
+                custom_attributes_json TEXT NOT NULL DEFAULT '{}',
+                updated_by TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+    )
+    conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_local_profiles_email ON local_profiles (email)"))
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
     (1, "ensure_v2_columns", _migration_1_ensure_v2_columns),
     (2, "add_footer_custom_attrs_admin_override", _migration_2_add_footer_custom_attrs_admin_override),
     (3, "normalize_lowercase_domains_and_emails", _migration_3_normalize_lowercase),
     (4, "add_rbac_scoped_assets_settings_and_audit_domain", _migration_4_v3_1_schema),
+    (5, "add_local_profiles", _migration_5_add_local_profiles),
 ]
 
 
