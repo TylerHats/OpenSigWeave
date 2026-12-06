@@ -9,6 +9,7 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
 ## Available Tags
 
 * `tylerhats/opensigweave:latest` — Latest stable release
+* `tylerhats/opensigweave:v3.1.0` — Pinned v3.1.0 release
 * `tylerhats/opensigweave:v3.0.1` — Pinned v3.0.1 release
 * `tylerhats/opensigweave:v3.0.0` — Pinned v3.0.0 release
 
@@ -49,7 +50,7 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
          - "127.0.0.1:8085:8085"
        volumes:
          - ./data:/data
-         - ./branding:/app/branding:ro
+         - ./branding:/app/branding
        # Optional: Attach to Mailcow's network so Rspamd reaches
        # http://opensigweave:8085/api/signature internally:
        # networks:
@@ -81,7 +82,7 @@ docker run -d \
   -e DATA_DIR=/data \
   -e BRANDING_DIR=/app/branding \
   -v "$(pwd)/data:/data" \
-  -v "$(pwd)/branding:/app/branding:ro" \
+  -v "$(pwd)/branding:/app/branding" \
   tylerhats/opensigweave:latest
 ```
 
@@ -89,8 +90,8 @@ docker run -d \
 
 ## Persistent Volumes
 
-* `/data` — Stores `opensigweave.db` (SQLite in WAL mode) and `/data/assets` (uploaded hosted signature images).
-* `/app/branding` *(optional, read-only)* — Mount custom white-label files (`logo.png`, `favicon.ico`, `settings.json`).
+* `/data` — Stores `opensigweave.db` (SQLite in WAL mode), `/data/assets` (uploaded hosted signature images + preserved originals), and `/data/backups` (manual & scheduled backups).
+* `/app/branding` *(read-write recommended)* — Stores UI-managed or pre-placed white-label files (`logo.png`, `favicon.ico`, `settings.json`) and allows backup restore of branding assets.
 
 ---
 
@@ -104,7 +105,7 @@ docker run -d \
 | `AUTHENTIK_URL` | Yes | — | Base URL of your Authentik server. |
 | `AUTHENTIK_SLUG` | Yes | — | Authentik application slug. |
 | `CLIENT_ID` / `CLIENT_SECRET` | Yes | — | OIDC application credentials. |
-| `AUTHENTIK_API_TOKEN` | Yes | — | Read-only service account token (`authentik_core.view_user`). |
+| `AUTHENTIK_API_TOKEN` | Recommended | — | Read-only service account token (`authentik_core.view_user`), or set encrypted via the UI when omitted from `.env`. |
 | `AUTHENTIK_CACHE_TTL` | No | `300` | Authentik attribute cache TTL in seconds. |
 | `SESSION_HTTPS_ONLY` | No | `true` | Set `false` only for local non-HTTPS testing. |
 | `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik groups governing portal access. |
@@ -118,4 +119,4 @@ OpenSigWeave includes a companion Rspamd Lua plugin (`rspamd/opensigweave.lua`) 
 For full setup guides (Nginx reverse proxy, Authentik configuration, Mailcow Rspamd Lua setup, conditional template syntax, and upgrading from v2.x), visit the GitHub repository:
 
 * [GitHub Repository & Full Documentation](https://github.com/TylerHats/OpenSigWeave)
-* [Release v3.0.1 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.0.1)
+* [Release v3.1.0 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.1.0)

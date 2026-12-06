@@ -27,6 +27,22 @@
         return fetch(url, { ...options, headers });
     }
 
+    async function readErrorDetail(res, fallback) {
+        try {
+            const err = await res.json();
+            if (err && err.detail) return String(err.detail);
+        } catch (_e) {}
+        return fallback;
+    }
+
+    function formatBytes(bytes) {
+        const num = Number(bytes || 0);
+        if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+        if (num >= 1024) return `${Math.round(num / 1024)} KB`;
+        return `${num} B`;
+    }
+    window.formatBytes = formatBytes;
+
     function formatVarToken(key) {
         return `{{ ${key} }}`;
     }
@@ -77,6 +93,30 @@
         updateLockForTarget(target);
     }
 
+    function insertImageUrlIntoTarget(target, url, altText = "Logo") {
+        const cleaned = (url || "").trim();
+        if (!cleaned) return false;
+        if (!cleaned.startsWith("https://") && !cleaned.startsWith("/assets/")) {
+            notify("Please provide an https:// URL or select a hosted asset.", "error");
+            return false;
+        }
+        const cfg = EDITOR_CONFIG[target];
+        if (!cfg) return false;
+        const rawEl = document.getElementById(cfg.rawId);
+        const q = cfg.getQuill();
+        if (q && !isRawLocked(cfg.rawId)) {
+            const range = q.getSelection(true) || { index: q.getLength(), length: 0 };
+            q.insertEmbed(range.index, "image", cleaned, "user");
+            if (rawEl) rawEl.value = getQuillHtml(q);
+        } else if (rawEl) {
+            const safeAlt = String(altText || "Logo").replace(/["<>]/g, "");
+            rawEl.value += `\n<img src="${cleaned}" alt="${safeAlt}" style="max-width: 240px; height: auto;">`;
+        }
+        updateLockForTarget(target);
+        notify("Image inserted!");
+        return true;
+    }
+
     function createQuill(selector, target, toolbarButtons) {
         const el = document.querySelector(selector);
         if (!el) return null;
@@ -86,7 +126,9 @@
                 toolbar: {
                     container: toolbarButtons,
                     handlers: {
-                        image: () => window.dispatchEvent(new CustomEvent("open-image-picker", { detail: target })),
+                        image: () => {
+                            window.dispatchEvent(new CustomEvent("open-image-picker", { detail: { target } }));
+                        },
                     },
                 },
             },
@@ -128,37 +170,18 @@
             userQuill.disable();
         }
 
+        const initialEmail = bootstrap.activeTargetEmail || bootstrap.userEmail || "";
         try {
-            const res = await apiFetch("/api/my-signature");
+            const res = await apiFetch(`/api/my-signature${initialEmail ? `?email=${encodeURIComponent(initialEmail)}` : ""}`);
             if (res.ok) {
                 const data = await res.json();
                 setEditorContent("personal", data.html_content || "");
+                window.dispatchEvent(new CustomEvent("signature-state-loaded", { detail: data }));
             }
         } catch (_err) {
-            // Keep empty editor on initial load failure.
+            // Keep initial bootstrap state if offline.
         }
     });
-
-    window.saveUserSignature = async function saveUserSignature() {
-        const finalHtml = document.getElementById("raw-html-editor").value;
-        const res = await apiFetch("/api/my-signature", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ html_content: finalHtml }),
-        });
-        if (res.ok) {
-            const data = await res.json();
-            setEditorContent("personal", data.html_content || "");
-            notify("Signature saved successfully!");
-        } else {
-            let detail = "Failed to save signature.";
-            try {
-                const err = await res.json();
-                if (err.detail) detail = err.detail;
-            } catch (_e) {}
-            notify(detail, "error");
-        }
-    };
 
     window.appShell = function appShell() {
         return {
@@ -166,9 +189,121 @@
             adminSubTab: "domains",
             adminLoaded: false,
             refreshingProfile: false,
+            isGlobalAdmin: Boolean(bootstrap.isGlobalAdmin),
+            isAnyAdmin: Boolean(bootstrap.isAnyAdmin),
+            canViewAuditLog: Boolean(bootstrap.canViewAuditLog),
+            branding: bootstrap.branding || {
+                has_logo: false,
+                has_favicon: false,
+                logo_version: 0,
+                favicon_version: 0,
+                app_name: "OpenSigWeave",
+                app_color: "#60a5fa",
+            },
+            manageableEmails: bootstrap.manageableEmails || [],
+            activeTargetEmail: bootstrap.activeTargetEmail || bootstrap.userEmail || "",
+            get activeTargetDomain() {
+                const parts = (this.activeTargetEmail || "").split("@");
+                return parts.length === 2 ? parts[1] : "";
+            },
+            canEdit: Boolean(bootstrap.canEdit),
+            lockReason: bootstrap.lockReason || "",
+            canUploadPersonalAssets: Boolean(bootstrap.canUploadPersonalAssets),
             profile: bootstrap.userData || {},
             customAttrs: bootstrap.customAttrs || [],
             defaultPreviewSrcdoc: buildPreviewSrcdoc(bootstrap.defaultTemplateHtml || "", false),
+            defaultIncludesFooter: Boolean(bootstrap.defaultIncludesFooter),
+
+            init() {
+                window.addEventListener("signature-state-loaded", (e) => {
+                    this.applySignatureState(e.detail);
+                });
+                window.addEventListener("branding-updated", (e) => {
+                    if (e.detail) {
+                        this.branding = e.detail;
+                        document.title = e.detail.app_name || "OpenSigWeave";
+                        const favEl = document.getElementById("osw-favicon");
+                        if (favEl) {
+                            if (e.detail.has_favicon) {
+                                favEl.removeAttribute("disabled");
+                                favEl.setAttribute("href", `/branding/favicon.ico?v=${e.detail.favicon_version || Date.now()}`);
+                            } else {
+                                favEl.setAttribute("disabled", "disabled");
+                                favEl.setAttribute("href", "");
+                            }
+                        }
+                    }
+                });
+                window.addEventListener("settings-updated", (e) => {
+                    if (e.detail && typeof e.detail.domain_admin_audit_log_enabled === "boolean") {
+                        this.canViewAuditLog = this.isGlobalAdmin || e.detail.domain_admin_audit_log_enabled;
+                    }
+                });
+                window.addEventListener("insert-asset-to-personal", (e) => {
+                    const asset = e.detail;
+                    if (asset && asset.public_url) {
+                        if (!this.canEdit) {
+                            notify("Editing is currently disabled for this signature.", "error");
+                            return;
+                        }
+                        insertImageUrlIntoTarget("personal", asset.public_url, asset.original_name);
+                    }
+                });
+                window.addEventListener("personal-quota-updated", (e) => {
+                    if (e.detail && typeof e.detail.can_upload_personal === "boolean") {
+                        this.canUploadPersonalAssets = e.detail.can_upload_personal;
+                    }
+                });
+            },
+
+            applySignatureState(data) {
+                if (!data) return;
+                this.activeTargetEmail = data.target_email || this.activeTargetEmail;
+                this.canEdit = Boolean(data.can_edit);
+                this.lockReason = data.lock_reason || "";
+                this.profile = data.variables || this.profile;
+                this.customAttrs = data.custom_attributes || [];
+                this.defaultPreviewSrcdoc = buildPreviewSrcdoc(data.default_template_html || "", false);
+                this.defaultIncludesFooter = Boolean(data.default_includes_footer);
+                if (userQuill) {
+                    if (this.canEdit) userQuill.enable();
+                    else userQuill.disable();
+                }
+            },
+
+            async switchTargetEmail(nextEmail) {
+                if (!nextEmail) return;
+                const res = await apiFetch(`/api/my-signature?email=${encodeURIComponent(nextEmail)}`);
+                if (res.ok) {
+                    const data = await res.json();
+                    this.applySignatureState(data);
+                    setEditorContent("personal", data.html_content || "");
+                    window.dispatchEvent(new CustomEvent("signature-target-changed", { detail: data.target_email }));
+                } else {
+                    notify(await readErrorDetail(res, "Failed to switch target email."), "error");
+                }
+            },
+
+            async saveActiveUserSignature() {
+                const rawEl = document.getElementById("raw-html-editor");
+                const finalHtml = rawEl ? rawEl.value : "";
+                const res = await apiFetch("/api/my-signature", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        html_content: finalHtml,
+                        target_email: this.activeTargetEmail,
+                    }),
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    setEditorContent("personal", data.html_content || "");
+                    notify("Signature saved successfully!");
+                } else {
+                    notify(await readErrorDetail(res, "Failed to save signature."), "error");
+                }
+            },
+
             get availableVariableTokens() {
                 const base = [
                     { key: "first_name", label: "First Name" },
@@ -181,13 +316,29 @@
                 const extra = (this.customAttrs || []).map((a) => ({ key: a.key, label: a.label || a.key }));
                 return [...base, ...extra];
             },
+
             switchTab(nextTab) {
                 this.tab = nextTab;
                 if (nextTab === "admin" && !this.adminLoaded) {
                     this.adminLoaded = true;
-                    window.dispatchEvent(new CustomEvent("admin-load-domains"));
+                    this.switchAdminSubTab(this.adminSubTab || "domains");
+                } else if (nextTab === "personal") {
+                    this.switchTargetEmail(this.activeTargetEmail);
+                    window.dispatchEvent(new CustomEvent("personal-assets-refresh"));
                 }
             },
+
+            switchAdminSubTab(sub) {
+                this.adminSubTab = sub;
+                if (sub === "domains") window.dispatchEvent(new CustomEvent("admin-load-domains"));
+                else if (sub === "assets") window.dispatchEvent(new CustomEvent("admin-load-assets"));
+                else if (sub === "audit") window.dispatchEvent(new CustomEvent("admin-load-audit"));
+                else if (sub === "access") window.dispatchEvent(new CustomEvent("admin-load-access"));
+                else if (sub === "branding") window.dispatchEvent(new CustomEvent("admin-load-branding"));
+                else if (sub === "backups") window.dispatchEvent(new CustomEvent("admin-load-backups"));
+                else if (sub === "updates") window.dispatchEvent(new CustomEvent("admin-load-updates"));
+            },
+
             async copyVariable(key) {
                 const token = `{{ ${key} }}`;
                 try {
@@ -197,20 +348,89 @@
                     notify(`Variable: ${token}`);
                 }
             },
+
             async refreshProfile() {
                 this.refreshingProfile = true;
                 try {
-                    const res = await apiFetch("/api/refresh-profile", { method: "POST" });
+                    const res = await apiFetch("/api/refresh-profile", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ target_email: this.activeTargetEmail }),
+                    });
                     if (res.ok) {
                         const data = await res.json();
                         this.profile = data.variables || this.profile;
                         this.customAttrs = data.custom_attributes || this.customAttrs;
+                        if (data.default_template_html) {
+                            this.defaultPreviewSrcdoc = buildPreviewSrcdoc(data.default_template_html, false);
+                            this.defaultIncludesFooter = Boolean(data.default_includes_footer);
+                        }
                         notify("Profile attributes refreshed from Authentik.");
                     } else {
                         notify("Failed to refresh profile.", "error");
                     }
                 } finally {
                     this.refreshingProfile = false;
+                }
+            },
+        };
+    };
+
+    window.personalAssetsPanel = function personalAssetsPanel() {
+        return {
+            personalAssets: [],
+            quotaLimits: { max_file_bytes: 1048576, max_count_per_user: 0, max_user_total_bytes: 10485760 },
+            personalUsage: { count: 0, used_bytes: 0 },
+            canUpload: Boolean(bootstrap.canUploadPersonalAssets),
+            exempt: Boolean(bootstrap.isGlobalAdmin),
+            uploading: false,
+            async init() {
+                await this.load();
+            },
+            get quotaSummaryText() {
+                if (this.exempt) return `Used: ${formatBytes(this.personalUsage.used_bytes)} (Global Admin exempt)`;
+                const countPart = this.quotaLimits.max_count_per_user > 0
+                    ? `${this.personalUsage.count}/${this.quotaLimits.max_count_per_user} files • `
+                    : `${this.personalUsage.count} files • `;
+                return `${countPart}${formatBytes(this.personalUsage.used_bytes)} / ${formatBytes(this.quotaLimits.max_user_total_bytes)}`;
+            },
+            async load(targetEmail = null) {
+                const activeEmail = targetEmail || bootstrap.activeTargetEmail || bootstrap.userEmail || "";
+                const domPart = activeEmail.includes("@") ? activeEmail.split("@")[1] : "";
+                const [assetsRes, quotaRes] = await Promise.all([
+                    apiFetch(`/api/assets?context=personal${domPart ? `&domain_name=${encodeURIComponent(domPart)}` : ""}`),
+                    apiFetch("/api/assets/quota-status"),
+                ]);
+                if (assetsRes.ok) {
+                    const allVisible = await assetsRes.json();
+                    this.personalAssets = allVisible.filter((a) => a.scope === "personal");
+                }
+                if (quotaRes.ok) {
+                    const q = await quotaRes.json();
+                    this.quotaLimits = q.limits || this.quotaLimits;
+                    this.personalUsage = q.personal || this.personalUsage;
+                    this.canUpload = Boolean(q.can_upload_personal);
+                    this.exempt = Boolean(q.exempt_from_limits);
+                    window.dispatchEvent(new CustomEvent("personal-quota-updated", { detail: q }));
+                }
+            },
+            async upload(event) {
+                const file = event.target.files[0];
+                if (!file) return;
+                this.uploading = true;
+                try {
+                    const form = new FormData();
+                    form.append("file", file);
+                    const res = await apiFetch("/api/assets/personal", { method: "POST", body: form });
+                    if (res.ok) {
+                        notify("Personal image uploaded!");
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                    } else {
+                        notify(await readErrorDetail(res, "Image upload failed."), "error");
+                    }
+                } finally {
+                    this.uploading = false;
+                    event.target.value = "";
                 }
             },
         };
@@ -313,12 +533,7 @@
                     this.show = false;
                     window.dispatchEvent(new CustomEvent("domain-updated"));
                 } else {
-                    let detail = "Failed to save domain settings.";
-                    try {
-                        const err = await res.json();
-                        if (err.detail) detail = err.detail;
-                    } catch (_e) {}
-                    notify(detail, "error");
+                    notify(await readErrorDetail(res, "Failed to save domain settings."), "error");
                 }
             },
             async fetchOverrides() {
@@ -375,12 +590,7 @@
                     this.editingUserEmail = "";
                     this.fetchOverrides();
                 } else {
-                    let detail = "Failed to save user override.";
-                    try {
-                        const err = await res.json();
-                        if (err.detail) detail = err.detail;
-                    } catch (_e) {}
-                    notify(detail, "error");
+                    notify(await readErrorDetail(res, "Failed to save user override."), "error");
                 }
             },
         };
@@ -466,7 +676,7 @@
                         this.footerOnly = Boolean(data.footer_only);
                         this.isDisabled = Boolean(data.is_disabled);
                     } else {
-                        notify("Failed to render preview.", "error");
+                        notify(await readErrorDetail(res, "Failed to render preview."), "error");
                         this.show = false;
                     }
                 } finally {
@@ -480,39 +690,64 @@
         return {
             show: false,
             target: "personal",
+            context: "personal",
+            domainName: "",
+            canUploadPersonal: Boolean(bootstrap.canUploadPersonalAssets),
+            uploading: false,
             assets: [],
             externalUrl: "",
-            async open(target) {
-                this.target = target || "personal";
+            async open(detail) {
+                if (typeof detail === "string") {
+                    this.target = detail;
+                    this.context = detail === "personal" ? "personal" : "admin";
+                    this.domainName = "";
+                    this.canUploadPersonal = Boolean(bootstrap.canUploadPersonalAssets);
+                } else {
+                    const d = detail || {};
+                    this.target = d.target || "personal";
+                    this.context = d.context || (this.target === "personal" ? "personal" : "admin");
+                    this.domainName = d.domainName || "";
+                    this.canUploadPersonal =
+                        typeof d.canUploadPersonal === "boolean"
+                            ? d.canUploadPersonal
+                            : Boolean(bootstrap.canUploadPersonalAssets);
+                }
                 this.externalUrl = "";
                 this.show = true;
-                const res = await apiFetch("/api/assets");
+                await this.fetchPickerAssets();
+            },
+            async fetchPickerAssets() {
+                const params = new URLSearchParams({ context: this.context });
+                if (this.domainName) params.set("domain_name", this.domainName);
+                const res = await apiFetch(`/api/assets?${params.toString()}`);
                 if (res.ok) {
                     this.assets = await res.json();
                 }
             },
+            async uploadPersonalInPicker(event) {
+                const file = event.target.files[0];
+                if (!file) return;
+                this.uploading = true;
+                try {
+                    const form = new FormData();
+                    form.append("file", file);
+                    const res = await apiFetch("/api/assets/personal", { method: "POST", body: form });
+                    if (res.ok) {
+                        notify("Image uploaded!");
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                        await this.fetchPickerAssets();
+                    } else {
+                        notify(await readErrorDetail(res, "Upload failed."), "error");
+                    }
+                } finally {
+                    this.uploading = false;
+                    event.target.value = "";
+                }
+            },
             insertUrl(url, altText = "Logo") {
-                const cleaned = (url || "").trim();
-                if (!cleaned) return;
-                if (!cleaned.startsWith("https://") && !cleaned.startsWith("/assets/")) {
-                    notify("Please provide an https:// URL or select a hosted asset.", "error");
-                    return;
+                if (insertImageUrlIntoTarget(this.target, url, altText)) {
+                    this.show = false;
                 }
-                const cfg = EDITOR_CONFIG[this.target];
-                if (!cfg) return;
-                const rawEl = document.getElementById(cfg.rawId);
-                const q = cfg.getQuill();
-                if (q && !isRawLocked(cfg.rawId)) {
-                    const range = q.getSelection(true) || { index: q.getLength(), length: 0 };
-                    q.insertEmbed(range.index, "image", cleaned, "user");
-                    if (rawEl) rawEl.value = getQuillHtml(q);
-                } else if (rawEl) {
-                    const safeAlt = altText.replace(/["<>]/g, "");
-                    rawEl.value += `\n<img src="${cleaned}" alt="${safeAlt}" style="max-width: 240px; height: auto;">`;
-                }
-                updateLockForTarget(this.target);
-                this.show = false;
-                notify("Image inserted!");
             },
         };
     };
@@ -552,12 +787,7 @@
                     if (res.ok) {
                         this.result = await res.json();
                     } else {
-                        let detail = "Dry-run lookup failed.";
-                        try {
-                            const err = await res.json();
-                            if (err.detail) detail = err.detail;
-                        } catch (_e) {}
-                        notify(detail, "error");
+                        notify(await readErrorDetail(res, "Dry-run lookup failed."), "error");
                     }
                 } finally {
                     this.loading = false;
@@ -568,38 +798,120 @@
 
     window.assetsPanel = function assetsPanel() {
         return {
+            isGlobalAdmin: Boolean(bootstrap.isGlobalAdmin),
+            domains: [],
             assets: [],
+            filterKey: "all",
+            uploadScope: bootstrap.isGlobalAdmin ? "global" : "domain",
+            uploadDomainId: "",
+            uploadAllDomains: true,
+            uploadAssignedDomainIds: [],
+            uploadVisibleToUsers: true,
+            uploadDomainAdminCanEdit: false,
+            domainQuotaInfo: null,
+            quotaLimits: { max_file_bytes: 1048576, max_domain_total_bytes: 52428800 },
             uploading: false,
-            async fetchAssets() {
-                const res = await apiFetch("/api/assets");
-                if (res.ok) {
-                    this.assets = await res.json();
+            showOrphansModal: false,
+            loadingOrphans: false,
+            orphans: [],
+            selectedOrphanIds: [],
+            orphanReclaimableBytes: 0,
+            cleaningOrphans: false,
+
+            async initAndFetch() {
+                const domRes = await apiFetch("/domains/");
+                if (domRes.ok) {
+                    this.domains = await domRes.json();
+                    if (!this.uploadDomainId && this.domains.length > 0) {
+                        this.uploadDomainId = String(this.domains[0].id);
+                    }
+                }
+                await this.fetchAssets();
+            },
+
+            async onFilterChange() {
+                if (this.filterKey.startsWith("domain:")) {
+                    const did = this.filterKey.split(":")[1];
+                    this.uploadDomainId = did;
+                }
+                await this.refreshDomainQuota();
+                await this.fetchAssets();
+            },
+
+            async refreshDomainQuota() {
+                if (this.isGlobalAdmin || !this.uploadDomainId) {
+                    this.domainQuotaInfo = null;
+                    return;
+                }
+                const qRes = await apiFetch(`/api/assets/quota-status?domain_id=${encodeURIComponent(this.uploadDomainId)}`);
+                if (qRes.ok) {
+                    const q = await qRes.json();
+                    this.quotaLimits = q.limits || this.quotaLimits;
+                    this.domainQuotaInfo = q.domain;
                 }
             },
+
+            async fetchAssets() {
+                const params = new URLSearchParams();
+                if (this.filterKey === "global" || this.filterKey === "personal") {
+                    params.set("scope", this.filterKey);
+                } else if (this.filterKey.startsWith("domain:")) {
+                    params.set("domain_id", this.filterKey.split(":")[1]);
+                } else {
+                    params.set("scope", "all");
+                }
+                const res = await apiFetch(`/api/admin/assets?${params.toString()}`);
+                if (res.ok) {
+                    this.assets = await res.json();
+                } else {
+                    notify(await readErrorDetail(res, "Failed to load assets."), "error");
+                }
+                if (!this.isGlobalAdmin && this.uploadDomainId) {
+                    const qRes = await apiFetch(`/api/assets/quota-status?domain_id=${encodeURIComponent(this.uploadDomainId)}`);
+                    if (qRes.ok) {
+                        const q = await qRes.json();
+                        this.quotaLimits = q.limits || this.quotaLimits;
+                        this.domainQuotaInfo = q.domain;
+                    }
+                }
+            },
+
             async upload(event) {
                 const file = event.target.files[0];
                 if (!file) return;
+                if (this.uploadScope === "domain" && !this.uploadDomainId) {
+                    notify("Please select a target domain first.", "error");
+                    event.target.value = "";
+                    return;
+                }
                 this.uploading = true;
                 try {
                     const form = new FormData();
                     form.append("file", file);
+                    form.append("scope", this.uploadScope);
+                    if (this.uploadScope === "domain") {
+                        form.append("domain_id", this.uploadDomainId);
+                    } else {
+                        form.append("all_domains", this.uploadAllDomains ? "true" : "false");
+                        form.append("assigned_domain_ids", JSON.stringify(this.uploadAssignedDomainIds.map(Number)));
+                        form.append("domain_admin_can_edit", this.uploadDomainAdminCanEdit ? "true" : "false");
+                    }
+                    form.append("visible_to_users", this.uploadVisibleToUsers ? "true" : "false");
+
                     const res = await apiFetch("/api/admin/assets", { method: "POST", body: form });
                     if (res.ok) {
                         notify("Image uploaded!");
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
                         await this.fetchAssets();
                     } else {
-                        let detail = "Image upload failed.";
-                        try {
-                            const err = await res.json();
-                            if (err.detail) detail = err.detail;
-                        } catch (_e) {}
-                        notify(detail, "error");
+                        notify(await readErrorDetail(res, "Image upload failed."), "error");
                     }
                 } finally {
                     this.uploading = false;
                     event.target.value = "";
                 }
             },
+
             async copyText(text, successMsg) {
                 try {
                     await navigator.clipboard.writeText(text);
@@ -608,17 +920,1152 @@
                     notify(text);
                 }
             },
+
+            formatBytes(bytes) {
+                const val = Number(bytes || 0);
+                if (val < 1024) return `${val} B`;
+                if (val < 1024 * 1024) return `${(val / 1024).toFixed(1)} KB`;
+                return `${(val / (1024 * 1024)).toFixed(2)} MB`;
+            },
+
+            async openOrphansModal() {
+                this.showOrphansModal = true;
+                this.loadingOrphans = true;
+                this.selectedOrphanIds = [];
+                try {
+                    const res = await apiFetch("/api/admin/assets/orphans");
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.orphans = data.orphans || [];
+                        this.orphanReclaimableBytes = Number(data.total_reclaimable_bytes || 0);
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to scan orphaned assets."), "error");
+                    }
+                } finally {
+                    this.loadingOrphans = false;
+                }
+            },
+
+            toggleAllOrphans(checked) {
+                this.selectedOrphanIds = checked ? this.orphans.map((o) => String(o.id)) : [];
+            },
+
+            async cleanupSelectedOrphans() {
+                const ids = this.selectedOrphanIds.map(Number).filter((n) => n > 0);
+                if (ids.length === 0) return;
+                this.cleaningOrphans = true;
+                try {
+                    const res = await apiFetch("/api/admin/assets/orphans/cleanup", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ asset_ids: ids }),
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        notify(`Deleted ${data.deleted_count} orphan asset(s), reclaimed ${this.formatBytes(data.reclaimed_bytes)}.`);
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                        await this.fetchAssets();
+                        await this.openOrphansModal();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to delete orphan assets."), "error");
+                    }
+                } finally {
+                    this.cleaningOrphans = false;
+                }
+            },
+        };
+    };
+
+    window.assetMetaModal = function assetMetaModal() {
+        return {
+            show: false,
+            saving: false,
+            isGlobalAdmin: Boolean(bootstrap.isGlobalAdmin),
+            assetId: null,
+            scope: "global",
+            originalName: "",
+            visibleToUsers: true,
+            domainAdminCanEdit: false,
+            allDomains: true,
+            assignedDomainIds: [],
+            domains: [],
+            open(detail) {
+                const a = detail.asset;
+                this.assetId = a.id;
+                this.scope = a.scope;
+                this.originalName = a.original_name;
+                this.visibleToUsers = Boolean(a.visible_to_users);
+                this.domainAdminCanEdit = Boolean(a.domain_admin_can_edit);
+                this.allDomains = Boolean(a.all_domains);
+                this.assignedDomainIds = [...(a.assigned_domain_ids || [])];
+                this.domains = detail.domains || [];
+                this.show = true;
+            },
+            async save() {
+                this.saving = true;
+                try {
+                    const body = {
+                        original_name: this.originalName,
+                        visible_to_users: this.visibleToUsers,
+                    };
+                    if (this.isGlobalAdmin && this.scope === "global") {
+                        body.domain_admin_can_edit = this.domainAdminCanEdit;
+                        body.all_domains = this.allDomains;
+                        body.assigned_domain_ids = this.allDomains ? [] : this.assignedDomainIds.map(Number);
+                    }
+                    const res = await apiFetch(`/api/assets/${this.assetId}/metadata`, {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(body),
+                    });
+                    if (res.ok) {
+                        notify("Asset settings updated!");
+                        this.show = false;
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to update asset settings."), "error");
+                    }
+                } finally {
+                    this.saving = false;
+                }
+            },
+        };
+    };
+
+    window.imageEditorModal = function imageEditorModal() {
+        return {
+            show: false,
+            loading: false,
+            saving: false,
+            asset: null,
+            imgObj: null,
+            objectUrl: "",
+            transformedDataUrl: "",
+            transW: 1,
+            transH: 1,
+            rotate: 0,
+            flipH: false,
+            flipV: false,
+            cropEnabled: false,
+            aspectPreset: null,
+            normX: 0.1,
+            normY: 0.1,
+            normW: 0.8,
+            normH: 0.8,
+            dragMode: null,
+            dragStartX: 0,
+            dragStartY: 0,
+            dragOrigRect: null,
+            resizeW: "",
+            resizeH: "",
+            lockAspect: true,
+            canvasBgMode: "checker-dark",
+
+            get cropBoxStyle() {
+                return `left: ${(this.normX * 100).toFixed(3)}%; top: ${(this.normY * 100).toFixed(3)}%; width: ${(this.normW * 100).toFixed(3)}%; height: ${(this.normH * 100).toFixed(3)}%;`;
+            },
+
+            get cropReadout() {
+                const px = this.computePixelCrop();
+                return `Crop: ${px.w}×${px.h} px (x=${px.x}, y=${px.y}) inside ${this.transW}×${this.transH}`;
+            },
+
+            async open(asset) {
+                this.close();
+                this.asset = asset;
+                this.show = true;
+                this.loading = true;
+                const params = asset.edit_params || {};
+                this.rotate = [0, 90, 180, 270].includes(Number(params.rotate)) ? Number(params.rotate) : 0;
+                this.flipH = Boolean(params.flip_h);
+                this.flipV = Boolean(params.flip_v);
+                this.resizeW = params.resize_w ? String(params.resize_w) : "";
+                this.resizeH = params.resize_h ? String(params.resize_h) : "";
+                this.aspectPreset = null;
+
+                try {
+                    const res = await apiFetch(`/api/assets/${asset.id}/original`);
+                    if (!res.ok) {
+                        notify(await readErrorDetail(res, "Failed to load original image."), "error");
+                        this.close();
+                        return;
+                    }
+                    const blob = await res.blob();
+                    this.objectUrl = URL.createObjectURL(blob);
+                    const img = new Image();
+                    await new Promise((resolve, reject) => {
+                        img.onload = resolve;
+                        img.onerror = reject;
+                        img.src = this.objectUrl;
+                    });
+                    this.imgObj = img;
+                    this.renderTransformedCanvas();
+
+                    if (params.crop && this.transW > 0 && this.transH > 0) {
+                        this.cropEnabled = true;
+                        this.normX = Math.max(0, Math.min(0.95, params.crop.x / this.transW));
+                        this.normY = Math.max(0, Math.min(0.95, params.crop.y / this.transH));
+                        this.normW = Math.max(0.05, Math.min(1 - this.normX, params.crop.w / this.transW));
+                        this.normH = Math.max(0.05, Math.min(1 - this.normY, params.crop.h / this.transH));
+                    } else {
+                        this.cropEnabled = false;
+                        this.normX = 0.08;
+                        this.normY = 0.08;
+                        this.normW = 0.84;
+                        this.normH = 0.84;
+                    }
+                } catch (_err) {
+                    notify("Unable to load original image for editing.", "error");
+                    this.close();
+                } finally {
+                    this.loading = false;
+                }
+            },
+
+            close() {
+                this.show = false;
+                this.dragMode = null;
+                if (this.objectUrl) {
+                    URL.revokeObjectURL(this.objectUrl);
+                    this.objectUrl = "";
+                }
+                this.imgObj = null;
+                this.transformedDataUrl = "";
+            },
+
+            renderTransformedCanvas() {
+                if (!this.imgObj) return;
+                const iw = this.imgObj.naturalWidth || this.imgObj.width;
+                const ih = this.imgObj.naturalHeight || this.imgObj.height;
+                const swapped = this.rotate === 90 || this.rotate === 270;
+                const cw = swapped ? ih : iw;
+                const ch = swapped ? iw : ih;
+                this.transW = cw;
+                this.transH = ch;
+
+                const canvas = document.createElement("canvas");
+                canvas.width = cw;
+                canvas.height = ch;
+                const ctx = canvas.getContext("2d");
+                ctx.translate(cw / 2, ch / 2);
+                ctx.scale(this.flipH ? -1 : 1, this.flipV ? -1 : 1);
+                ctx.rotate((this.rotate * Math.PI) / 180);
+                ctx.drawImage(this.imgObj, -iw / 2, -ih / 2);
+                this.transformedDataUrl = canvas.toDataURL("image/png");
+            },
+
+            rotateStep(delta) {
+                this.rotate = (this.rotate + delta + 360) % 360;
+                this.renderTransformedCanvas();
+                if (this.cropEnabled && this.aspectPreset) {
+                    this.setAspectPreset(this.aspectPreset);
+                }
+            },
+
+            toggleFlip(axis) {
+                if (axis === "h") this.flipH = !this.flipH;
+                else this.flipV = !this.flipV;
+                this.renderTransformedCanvas();
+            },
+
+            setAspectPreset(ratio) {
+                this.aspectPreset = ratio;
+                if (!ratio || this.transW <= 0 || this.transH <= 0) return;
+                // Compute normalized box matching pixel ratio inside current image bounds.
+                const cx = this.normX + this.normW / 2;
+                const cy = this.normY + this.normH / 2;
+                let pixW = Math.min(this.transW * 0.85, this.transH * 0.85 * ratio);
+                let pixH = pixW / ratio;
+                if (pixH > this.transH * 0.9) {
+                    pixH = this.transH * 0.9;
+                    pixW = pixH * ratio;
+                }
+                const nw = Math.max(0.05, Math.min(1, pixW / this.transW));
+                const nh = Math.max(0.05, Math.min(1, pixH / this.transH));
+                this.normW = nw;
+                this.normH = nh;
+                this.normX = Math.max(0, Math.min(1 - nw, cx - nw / 2));
+                this.normY = Math.max(0, Math.min(1 - nh, cy - nh / 2));
+            },
+
+            startDrag(mode, event) {
+                if (!this.cropEnabled) return;
+                this.dragMode = mode;
+                this.dragStartX = event.clientX;
+                this.dragStartY = event.clientY;
+                this.dragOrigRect = { x: this.normX, y: this.normY, w: this.normW, h: this.normH };
+            },
+
+            onPointerMove(event) {
+                if (!this.dragMode || !this.dragOrigRect || !this.$refs.stageImg) return;
+                const rect = this.$refs.stageImg.getBoundingClientRect();
+                if (!rect.width || !rect.height) return;
+                const dx = (event.clientX - this.dragStartX) / rect.width;
+                const dy = (event.clientY - this.dragStartY) / rect.height;
+                const o = this.dragOrigRect;
+                const minNormW = Math.min(0.95, 8 / Math.max(this.transW, 1));
+                const minNormH = Math.min(0.95, 8 / Math.max(this.transH, 1));
+
+                if (this.dragMode === "move") {
+                    this.normX = Math.max(0, Math.min(1 - o.w, o.x + dx));
+                    this.normY = Math.max(0, Math.min(1 - o.h, o.y + dy));
+                    return;
+                }
+
+                let nx = o.x;
+                let ny = o.y;
+                let nw = o.w;
+                let nh = o.h;
+                if (this.dragMode.includes("e")) {
+                    nw = Math.max(minNormW, Math.min(1 - o.x, o.w + dx));
+                }
+                if (this.dragMode.includes("s")) {
+                    nh = Math.max(minNormH, Math.min(1 - o.y, o.h + dy));
+                }
+                if (this.dragMode.includes("w")) {
+                    const right = o.x + o.w;
+                    nx = Math.max(0, Math.min(right - minNormW, o.x + dx));
+                    nw = right - nx;
+                }
+                if (this.dragMode.includes("n")) {
+                    const bottom = o.y + o.h;
+                    ny = Math.max(0, Math.min(bottom - minNormH, o.y + dy));
+                    nh = bottom - ny;
+                }
+
+                if (this.aspectPreset) {
+                    const targetNormRatio = (this.aspectPreset * this.transH) / Math.max(this.transW, 1);
+                    nh = Math.max(minNormH, nw / targetNormRatio);
+                    if (ny + nh > 1) {
+                        nh = 1 - ny;
+                        nw = nh * targetNormRatio;
+                    }
+                    if (nx + nw > 1) {
+                        nw = 1 - nx;
+                        nh = nw / targetNormRatio;
+                    }
+                }
+
+                this.normX = nx;
+                this.normY = ny;
+                this.normW = nw;
+                this.normH = nh;
+            },
+
+            onPointerUp() {
+                this.dragMode = null;
+                this.dragOrigRect = null;
+            },
+
+            computePixelCrop() {
+                const x = Math.max(0, Math.round(this.normX * this.transW));
+                const y = Math.max(0, Math.round(this.normY * this.transH));
+                const w = Math.max(8, Math.min(this.transW - x, Math.round(this.normW * this.transW)));
+                const h = Math.max(8, Math.min(this.transH - y, Math.round(this.normH * this.transH)));
+                return { x, y, w, h };
+            },
+
+            onResizeInput(changed) {
+                if (!this.lockAspect) return;
+                const base = this.cropEnabled ? this.computePixelCrop() : { w: this.transW, h: this.transH };
+                const ratio = base.w / Math.max(base.h, 1);
+                if (changed === "w" && this.resizeW) {
+                    const wVal = Number(this.resizeW);
+                    if (wVal > 0) this.resizeH = String(Math.max(16, Math.round(wVal / ratio)));
+                } else if (changed === "h" && this.resizeH) {
+                    const hVal = Number(this.resizeH);
+                    if (hVal > 0) this.resizeW = String(Math.max(16, Math.round(hVal * ratio)));
+                }
+            },
+
+            applyWidthPreset(px) {
+                this.resizeW = String(px);
+                if (this.lockAspect) {
+                    this.onResizeInput("w");
+                } else {
+                    this.resizeH = "";
+                }
+            },
+
+            resetTransforms() {
+                this.rotate = 0;
+                this.flipH = false;
+                this.flipV = false;
+                this.cropEnabled = false;
+                this.aspectPreset = null;
+                this.resizeW = "";
+                this.resizeH = "";
+                this.normX = 0.08;
+                this.normY = 0.08;
+                this.normW = 0.84;
+                this.normH = 0.84;
+                this.renderTransformedCanvas();
+            },
+
+            async saveEdits() {
+                if (!this.asset) return;
+                this.saving = true;
+                try {
+                    const body = {
+                        rotate: this.rotate,
+                        flip_h: this.flipH,
+                        flip_v: this.flipV,
+                        crop: this.cropEnabled ? this.computePixelCrop() : null,
+                        resize_w: this.resizeW ? Number(this.resizeW) : null,
+                        resize_h: this.resizeH ? Number(this.resizeH) : null,
+                    };
+                    const res = await apiFetch(`/api/assets/${this.asset.id}/edit`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(body),
+                    });
+                    if (res.ok) {
+                        notify("Image edits applied cleanly!");
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                        this.close();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to apply image edits."), "error");
+                    }
+                } finally {
+                    this.saving = false;
+                }
+            },
+
+            async revertToOriginal() {
+                if (!this.asset) return;
+                this.saving = true;
+                try {
+                    const res = await apiFetch(`/api/assets/${this.asset.id}/revert`, { method: "POST" });
+                    if (res.ok) {
+                        notify("Image reverted to original!");
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                        this.close();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to revert image."), "error");
+                    }
+                } finally {
+                    this.saving = false;
+                }
+            },
         };
     };
 
     window.auditPanel = function auditPanel() {
         return {
             logs: [],
+            filterQ: "",
+            filterAction: "",
+            filterActor: "",
+            filterDomain: "",
+            filterLimit: "100",
+
+            buildAuditParams() {
+                const p = new URLSearchParams();
+                p.set("limit", String(this.filterLimit || 100));
+                if (this.filterQ.trim()) p.set("q", this.filterQ.trim());
+                if (this.filterAction.trim()) p.set("action", this.filterAction.trim());
+                if (this.filterActor.trim()) p.set("actor", this.filterActor.trim());
+                if (this.filterDomain.trim()) p.set("domain_name", this.filterDomain.trim());
+                return p.toString();
+            },
+
             async fetchLogs() {
-                const res = await apiFetch("/api/admin/audit-logs?limit=100");
+                const qs = this.buildAuditParams();
+                const res = await apiFetch(`/api/admin/audit-logs?${qs}`);
                 if (res.ok) {
                     this.logs = await res.json();
+                } else {
+                    notify(await readErrorDetail(res, "Failed to load audit log."), "error");
                 }
+            },
+
+            clearFilters() {
+                this.filterQ = "";
+                this.filterAction = "";
+                this.filterActor = "";
+                this.filterDomain = "";
+                this.filterLimit = "100";
+                this.fetchLogs();
+            },
+
+            exportUrl(format) {
+                const p = new URLSearchParams(this.buildAuditParams());
+                p.set("format", format);
+                return `/api/admin/audit-logs/export?${p.toString()}`;
+            },
+        };
+    };
+
+    window.accessControlPanel = function accessControlPanel() {
+        return {
+            users: [],
+            availableDomains: [],
+            modalOpen: false,
+            editingId: null,
+            formEmail: "",
+            formDomainIds: [],
+            formSignatureEmails: [],
+            newSigInput: "",
+            formNotes: "",
+            saving: false,
+            checkingEmail: false,
+            emailCheck: null,
+
+            async loadAll() {
+                const [usersRes, domRes] = await Promise.all([
+                    apiFetch("/api/admin/access-control"),
+                    apiFetch("/domains/"),
+                ]);
+                if (usersRes.ok) this.users = await usersRes.json();
+                if (domRes.ok) this.availableDomains = await domRes.json();
+            },
+
+            openModal(entry) {
+                if (entry) {
+                    this.editingId = entry.id;
+                    this.formEmail = entry.email;
+                    this.formDomainIds = [...(entry.domain_ids || [])];
+                    this.formSignatureEmails = [...(entry.signature_emails || [])];
+                    this.formNotes = entry.notes || "";
+                } else {
+                    this.editingId = null;
+                    this.formEmail = "";
+                    this.formDomainIds = [];
+                    this.formSignatureEmails = [];
+                    this.formNotes = "";
+                }
+                this.newSigInput = "";
+                this.emailCheck = null;
+                this.checkingEmail = false;
+                this.modalOpen = true;
+            },
+
+            async checkEmail(rawEmail) {
+                const email = (rawEmail || "").trim().toLowerCase();
+                if (!email || !email.includes("@")) {
+                    this.emailCheck = null;
+                    return;
+                }
+                this.checkingEmail = true;
+                try {
+                    const res = await apiFetch(`/api/admin/access-control/check-email?email=${encodeURIComponent(email)}`);
+                    if (res.ok) {
+                        this.emailCheck = await res.json();
+                    } else {
+                        this.emailCheck = null;
+                    }
+                } finally {
+                    this.checkingEmail = false;
+                }
+            },
+
+            addSignatureEmails() {
+                const raw = (this.newSigInput || "").trim();
+                if (!raw) return;
+                const parts = raw.split(/[\s,;]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+                for (const em of parts) {
+                    if (!em.includes("@")) {
+                        notify(`Invalid email: ${em}`, "error");
+                        continue;
+                    }
+                    if (!this.formSignatureEmails.includes(em)) {
+                        this.formSignatureEmails.push(em);
+                    }
+                }
+                this.newSigInput = "";
+            },
+
+            removeSignatureEmail(idx) {
+                this.formSignatureEmails.splice(idx, 1);
+            },
+
+            async save() {
+                this.addSignatureEmails();
+                this.saving = true;
+                try {
+                    const body = {
+                        email: this.formEmail,
+                        domain_ids: this.formDomainIds.map(Number),
+                        signature_emails: this.formSignatureEmails,
+                        notes: this.formNotes,
+                    };
+                    const url = this.editingId ? `/api/admin/access-control/${this.editingId}` : "/api/admin/access-control";
+                    const method = this.editingId ? "PUT" : "POST";
+                    const res = await apiFetch(url, {
+                        method,
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(body),
+                    });
+                    if (res.ok) {
+                        notify("Delegated permissions saved!");
+                        this.modalOpen = false;
+                        await this.loadAll();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to save delegated user."), "error");
+                    }
+                } finally {
+                    this.saving = false;
+                }
+            },
+        };
+    };
+
+    window.brandingSettingsPanel = function brandingSettingsPanel() {
+        return {
+            brandingState: { has_logo: false, has_favicon: false, app_name: "OpenSigWeave", app_color: "#60a5fa", writable: true, branding_dir: "" },
+            appNameInput: "OpenSigWeave",
+            appColorInput: "#60a5fa",
+            sysSettings: { domain_admin_audit_log_enabled: true },
+            quotaForm: { maxFileMb: 1, maxUserCount: 0, maxUserTotalMb: 10, maxDomainTotalMb: 50 },
+            savingText: false,
+            savingSys: false,
+            authentikTokenInput: "",
+            savingToken: false,
+            testingAuthentik: false,
+            authentikTestResult: null,
+
+            async loadAll() {
+                this.authentikTestResult = null;
+                const [bRes, sRes] = await Promise.all([
+                    apiFetch("/api/admin/branding"),
+                    apiFetch("/api/admin/settings"),
+                ]);
+                if (bRes.ok) {
+                    const b = await bRes.json();
+                    this.brandingState = b;
+                    this.appNameInput = b.app_name || "OpenSigWeave";
+                    this.appColorInput = b.app_color || "#60a5fa";
+                }
+                if (sRes.ok) {
+                    const s = await sRes.json();
+                    this.sysSettings = s;
+                    this.quotaForm = {
+                        maxFileMb: Number((s.upload_max_file_bytes / (1024 * 1024)).toFixed(2)),
+                        maxUserCount: Number(s.upload_max_count_per_user || 0),
+                        maxUserTotalMb: Math.round(s.upload_max_user_total_bytes / (1024 * 1024)),
+                        maxDomainTotalMb: Math.round(s.upload_max_domain_total_bytes / (1024 * 1024)),
+                    };
+                }
+            },
+
+            async saveBrandingText() {
+                this.savingText = true;
+                try {
+                    const res = await apiFetch("/api/admin/branding", {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ app_name: this.appNameInput, app_color: this.appColorInput }),
+                    });
+                    if (res.ok) {
+                        const updated = await res.json();
+                        this.brandingState = { ...this.brandingState, ...updated };
+                        window.dispatchEvent(new CustomEvent("branding-updated", { detail: updated }));
+                        notify("Branding settings updated!");
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to update branding."), "error");
+                    }
+                } finally {
+                    this.savingText = false;
+                }
+            },
+
+            async uploadLogo(event) {
+                const file = event.target.files[0];
+                if (!file) return;
+                const form = new FormData();
+                form.append("file", file);
+                const res = await apiFetch("/api/admin/branding/logo", { method: "POST", body: form });
+                event.target.value = "";
+                if (res.ok) {
+                    const updated = await res.json();
+                    this.brandingState = { ...this.brandingState, ...updated };
+                    window.dispatchEvent(new CustomEvent("branding-updated", { detail: updated }));
+                    notify("Logo updated!");
+                } else {
+                    notify(await readErrorDetail(res, "Logo upload failed."), "error");
+                }
+            },
+
+            async resetLogo() {
+                const res = await apiFetch("/api/admin/branding/logo", { method: "DELETE" });
+                if (res.ok) {
+                    const updated = await res.json();
+                    this.brandingState = { ...this.brandingState, ...updated };
+                    window.dispatchEvent(new CustomEvent("branding-updated", { detail: updated }));
+                    notify("Logo removed!");
+                } else {
+                    notify(await readErrorDetail(res, "Failed to remove logo."), "error");
+                }
+            },
+
+            async uploadFavicon(event) {
+                const file = event.target.files[0];
+                if (!file) return;
+                const form = new FormData();
+                form.append("file", file);
+                const res = await apiFetch("/api/admin/branding/favicon", { method: "POST", body: form });
+                event.target.value = "";
+                if (res.ok) {
+                    const updated = await res.json();
+                    this.brandingState = { ...this.brandingState, ...updated };
+                    window.dispatchEvent(new CustomEvent("branding-updated", { detail: updated }));
+                    notify("Favicon updated!");
+                } else {
+                    notify(await readErrorDetail(res, "Favicon upload failed."), "error");
+                }
+            },
+
+            async resetFavicon() {
+                const res = await apiFetch("/api/admin/branding/favicon", { method: "DELETE" });
+                if (res.ok) {
+                    const updated = await res.json();
+                    this.brandingState = { ...this.brandingState, ...updated };
+                    window.dispatchEvent(new CustomEvent("branding-updated", { detail: updated }));
+                    notify("Favicon removed!");
+                } else {
+                    notify(await readErrorDetail(res, "Failed to remove favicon."), "error");
+                }
+            },
+
+            async saveSystemSettings() {
+                this.savingSys = true;
+                try {
+                    const payload = {
+                        domain_admin_audit_log_enabled: Boolean(this.sysSettings.domain_admin_audit_log_enabled),
+                        upload_max_file_bytes: Math.round(Number(this.quotaForm.maxFileMb || 1) * 1024 * 1024),
+                        upload_max_count_per_user: Math.max(0, Math.round(Number(this.quotaForm.maxUserCount || 0))),
+                        upload_max_user_total_bytes: Math.round(Number(this.quotaForm.maxUserTotalMb || 10) * 1024 * 1024),
+                        upload_max_domain_total_bytes: Math.round(Number(this.quotaForm.maxDomainTotalMb || 50) * 1024 * 1024),
+                    };
+                    const res = await apiFetch("/api/admin/settings", {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(payload),
+                    });
+                    if (res.ok) {
+                        const saved = await res.json();
+                        this.sysSettings = { ...this.sysSettings, ...saved };
+                        window.dispatchEvent(new CustomEvent("settings-updated", { detail: saved }));
+                        notify("Global settings & quotas saved!");
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to save settings."), "error");
+                    }
+                } finally {
+                    this.savingSys = false;
+                }
+            },
+
+            async saveAuthentikToken(tokenValue) {
+                this.savingToken = true;
+                try {
+                    const res = await apiFetch("/api/admin/settings/authentik-token", {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ token: String(tokenValue || "") }),
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.sysSettings = { ...this.sysSettings, ...data };
+                        this.authentikTokenInput = "";
+                        this.authentikTestResult = null;
+                        notify(data.authentik_token_configured ? "Authentik API token saved (encrypted)." : "UI Authentik API token cleared.");
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to update Authentik token."), "error");
+                    }
+                } finally {
+                    this.savingToken = false;
+                }
+            },
+
+            async testAuthentikConnection() {
+                this.testingAuthentik = true;
+                this.authentikTestResult = null;
+                try {
+                    const payload = {};
+                    if (this.authentikTokenInput.trim()) {
+                        payload.token = this.authentikTokenInput.trim();
+                    }
+                    const res = await apiFetch("/api/admin/settings/test-authentik", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(payload),
+                    });
+                    if (res.ok) {
+                        this.authentikTestResult = await res.json();
+                    } else {
+                        const msg = await readErrorDetail(res, "Authentik connection test failed.");
+                        this.authentikTestResult = { ok: false, detail: msg };
+                    }
+                } finally {
+                    this.testingAuthentik = false;
+                }
+            },
+        };
+    };
+
+    window.backupsPanel = function backupsPanel() {
+        return {
+            backups: [],
+            schedule: { enabled: false, frequency: "daily", hour_utc: 3, weekday: 0, interval_hours: 24, retention_count: 7, last_run_at: "" },
+            brandingWritable: true,
+            creating: false,
+            savingSchedule: false,
+            encModalOpen: false,
+            encPass1: "",
+            encPass2: "",
+            encIncludeEnv: true,
+            exportingEnc: false,
+            selectedRestoreFile: null,
+            uploadPassphrase: "",
+            restoreBranding: true,
+            restoreEnv: false,
+            restoreConfirmOpen: false,
+            restoreMode: "",
+            restoreStoredName: "",
+            restoreTargetLabel: "",
+            restoreConfirmWord: "",
+            restoring: false,
+            inspecting: false,
+            inspectedBackup: null,
+            inspectedLabel: "",
+            envManualOpen: false,
+            envManualText: "",
+
+            async init() {
+                window.addEventListener("backups-updated", () => this.fetchOverview());
+            },
+
+            async fetchOverview() {
+                const res = await apiFetch("/api/admin/backups");
+                if (res.ok) {
+                    const data = await res.json();
+                    this.backups = data.backups || [];
+                    this.schedule = data.schedule || this.schedule;
+                    this.brandingWritable = Boolean(data.branding_writable);
+                }
+            },
+
+            async createBackup() {
+                this.creating = true;
+                try {
+                    const res = await apiFetch("/api/admin/backups", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ trigger: "manual" }),
+                    });
+                    if (res.ok) {
+                        notify("Backup snapshot created!");
+                        await this.fetchOverview();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to create backup."), "error");
+                    }
+                } finally {
+                    this.creating = false;
+                }
+            },
+
+            openEncryptedExportModal() {
+                this.encPass1 = "";
+                this.encPass2 = "";
+                this.encIncludeEnv = true;
+                this.encModalOpen = true;
+            },
+
+            async downloadEncryptedExport() {
+                if (this.encPass1.length < 12) {
+                    notify("Passphrase must be at least 12 characters long.", "error");
+                    return;
+                }
+                if (this.encPass1 !== this.encPass2) {
+                    notify("Passphrases do not match.", "error");
+                    return;
+                }
+                this.exportingEnc = true;
+                try {
+                    const res = await apiFetch("/api/admin/backups/export-encrypted", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ passphrase: this.encPass1, include_env: this.encIncludeEnv }),
+                    });
+                    if (!res.ok) {
+                        notify(await readErrorDetail(res, "Failed to generate encrypted backup."), "error");
+                        return;
+                    }
+                    const blob = await res.blob();
+                    const disp = res.headers.get("content-disposition") || "";
+                    const match = disp.match(/filename="([^"]+)"/);
+                    const fname = match ? match[1] : "opensigweave-backup.oswbak.enc";
+                    const dlUrl = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = dlUrl;
+                    a.download = fname;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(dlUrl);
+                    this.encModalOpen = false;
+                    notify("Encrypted backup downloaded!");
+                } finally {
+                    this.exportingEnc = false;
+                }
+            },
+
+            async saveSchedule() {
+                this.savingSchedule = true;
+                try {
+                    const res = await apiFetch("/api/admin/backups/schedule", {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(this.schedule),
+                    });
+                    if (res.ok) {
+                        notify("Backup schedule saved!");
+                        await this.fetchOverview();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to save backup schedule."), "error");
+                    }
+                } finally {
+                    this.savingSchedule = false;
+                }
+            },
+
+            onRestoreFileSelected(event) {
+                this.selectedRestoreFile = event.target.files[0] || null;
+            },
+
+            requestRestoreUploaded() {
+                if (!this.selectedRestoreFile) return;
+                this.restoreMode = "upload";
+                this.restoreStoredName = "";
+                this.restoreTargetLabel = this.selectedRestoreFile.name;
+                this.restoreConfirmWord = "";
+                this.restoreConfirmOpen = true;
+            },
+
+            requestRestoreStored(filename) {
+                this.restoreMode = "stored";
+                this.restoreStoredName = filename;
+                this.restoreTargetLabel = filename;
+                this.restoreConfirmWord = "";
+                this.restoreConfirmOpen = true;
+            },
+
+            async executeConfirmedRestore() {
+                if (this.restoreConfirmWord !== "RESTORE") return;
+                this.restoring = true;
+                try {
+                    const form = new FormData();
+                    if (this.restoreMode === "upload" && this.selectedRestoreFile) {
+                        form.append("file", this.selectedRestoreFile);
+                        if (this.uploadPassphrase) form.append("passphrase", this.uploadPassphrase);
+                        form.append("restore_branding", this.restoreBranding ? "true" : "false");
+                        form.append("restore_env", this.restoreEnv ? "true" : "false");
+                    } else {
+                        form.append("stored_filename", this.restoreStoredName);
+                        form.append("restore_branding", "true");
+                        form.append("restore_env", "false");
+                    }
+                    const res = await apiFetch("/api/admin/backups/restore", { method: "POST", body: form });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.restoreConfirmOpen = false;
+                        this.selectedRestoreFile = null;
+                        this.inspectedBackup = null;
+                        this.inspectedLabel = "";
+                        if (this.$refs.restoreFileInput) this.$refs.restoreFileInput.value = "";
+                        notify(`Restore completed (safety snapshot: ${data.pre_restore_backup})`);
+                        if (Array.isArray(data.warnings)) {
+                            for (const w of data.warnings) {
+                                notify(w, "error");
+                            }
+                        }
+                        if (data.env_manual_required && data.env_text) {
+                            this.envManualText = data.env_text;
+                            this.envManualOpen = true;
+                        }
+                        await this.fetchOverview();
+                        window.dispatchEvent(new CustomEvent("domain-updated"));
+                        window.dispatchEvent(new CustomEvent("assets-updated"));
+                    } else {
+                        notify(await readErrorDetail(res, "Backup restore failed."), "error");
+                    }
+                } finally {
+                    this.restoring = false;
+                }
+            },
+
+            async copyManualEnv() {
+                try {
+                    await navigator.clipboard.writeText(this.envManualText);
+                    notify("Copied decrypted .env contents!");
+                } catch (_err) {
+                    notify("Select the text area and copy manually.", "error");
+                }
+            },
+
+            closeEnvManualModal() {
+                this.envManualText = "";
+                this.envManualOpen = false;
+            },
+
+            async inspectUploaded() {
+                if (!this.selectedRestoreFile) return;
+                this.inspecting = true;
+                try {
+                    const form = new FormData();
+                    form.append("file", this.selectedRestoreFile);
+                    if (this.uploadPassphrase) form.append("passphrase", this.uploadPassphrase);
+                    const res = await apiFetch("/api/admin/backups/inspect", { method: "POST", body: form });
+                    if (res.ok) {
+                        this.inspectedBackup = await res.json();
+                        this.inspectedLabel = this.selectedRestoreFile.name;
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to inspect uploaded backup."), "error");
+                    }
+                } finally {
+                    this.inspecting = false;
+                }
+            },
+
+            async inspectStored(filename) {
+                if (!filename) return;
+                this.inspecting = true;
+                try {
+                    const form = new FormData();
+                    form.append("stored_filename", filename);
+                    const res = await apiFetch("/api/admin/backups/inspect", { method: "POST", body: form });
+                    if (res.ok) {
+                        this.inspectedBackup = await res.json();
+                        this.inspectedLabel = filename;
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to inspect backup archive."), "error");
+                    }
+                } finally {
+                    this.inspecting = false;
+                }
+            },
+        };
+    };
+
+    window.updatesPanel = function updatesPanel() {
+        return {
+            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.1.0"}`, capabilities: {}, execution: {} },
+            selectedChannel: "stable",
+            checking: false,
+            applying: false,
+            pollingRestart: false,
+            updateCompleted: false,
+            updatePollMessage: "",
+
+            async fetchStatus(forceCheck = false) {
+                this.checking = true;
+                try {
+                    const url = forceCheck
+                        ? `/api/admin/updates/check?channel=${encodeURIComponent(this.selectedChannel)}`
+                        : "/api/admin/updates/status";
+                    const method = forceCheck ? "POST" : "GET";
+                    const res = await apiFetch(url, { method });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.status = data;
+                        this.selectedChannel = data.saved_channel || data.channel || "stable";
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to check updates."), "error");
+                    }
+                } finally {
+                    this.checking = false;
+                }
+            },
+
+            async saveChannel() {
+                const res = await apiFetch("/api/admin/updates/settings", {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ channel: this.selectedChannel }),
+                });
+                if (res.ok) {
+                    notify(`Update channel set to ${this.selectedChannel}`);
+                    await this.fetchStatus(true);
+                } else {
+                    notify(await readErrorDetail(res, "Failed to change update channel."), "error");
+                    await this.fetchStatus(false);
+                }
+            },
+
+            async copyCommand() {
+                const cmd = "docker compose pull && docker compose up -d";
+                try {
+                    await navigator.clipboard.writeText(cmd);
+                    notify("Copied Docker update command!");
+                } catch (_err) {
+                    notify(cmd);
+                }
+            },
+
+            async applyUpdate() {
+                if (!this.status.latest_ref) return;
+                this.applying = true;
+                this.updateCompleted = false;
+                try {
+                    const res = await apiFetch("/api/admin/updates/apply", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            channel: this.status.channel,
+                            target_ref: this.status.latest_ref,
+                        }),
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        notify(`Update queued (pre-update backup: ${data.pre_update_backup}).`);
+                        this.startRestartPoll();
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to apply update."), "error");
+                    }
+                } finally {
+                    this.applying = false;
+                }
+            },
+
+            reloadPage() {
+                window.location.reload();
+            },
+
+            async startRestartPoll() {
+                this.pollingRestart = true;
+                this.updateCompleted = false;
+                this.updatePollMessage = "Update triggered. Waiting for updater and service restart...";
+                let sawDown = false;
+                for (let attempt = 1; attempt <= 24; attempt++) {
+                    await new Promise((resolve) => setTimeout(resolve, 2500));
+                    try {
+                        const hRes = await fetch("/healthz", { cache: "no-store" });
+                        if (!hRes.ok) {
+                            sawDown = true;
+                            this.updatePollMessage = `Service restarting (check ${attempt}/24)...`;
+                            continue;
+                        }
+                        if (sawDown || attempt >= 4) {
+                            const sRes = await apiFetch("/api/admin/updates/status");
+                            if (sRes.ok) {
+                                const data = await sRes.json();
+                                this.status = data;
+                                if (!data.execution || !data.execution.running) {
+                                    this.pollingRestart = false;
+                                    this.updateCompleted = true;
+                                    this.updatePollMessage = `Update finished (${data.current_version || "ready"}). Reload the portal to load updated UI assets.`;
+                                    return;
+                                }
+                            }
+                        }
+                        this.updatePollMessage = `Updater running, waiting for restart completion (${attempt}/24)...`;
+                    } catch (_err) {
+                        sawDown = true;
+                        this.updatePollMessage = `Connection closed during service restart — waiting for OpenSigWeave to come back (${attempt}/24)...`;
+                    }
+                }
+                this.pollingRestart = false;
+                this.updatePollMessage = "Restart check timed out after 60s. Click Check Now or refresh manually to inspect status.";
             },
         };
     };
@@ -629,25 +2076,38 @@
             domain: null,
             action: "",
             targetId: null,
+            targetEmail: null,
             title: "",
             message: "",
             destructive: false,
+            loadingUsage: false,
+            assetUsage: null,
             open(detail) {
                 this.show = true;
                 this.action = detail.action;
                 this.domain = detail.domain || null;
                 this.targetId = detail.targetId || null;
-                this.destructive = ["delete", "clear-user", "clear-admin", "delete-asset"].includes(this.action);
+                this.targetEmail = detail.targetEmail || null;
+                this.loadingUsage = false;
+                this.assetUsage = null;
+                this.destructive = [
+                    "delete",
+                    "clear-user",
+                    "clear-admin",
+                    "delete-asset",
+                    "delete-access-user",
+                    "delete-backup",
+                ].includes(this.action);
 
                 if (this.action === "toggle") {
                     this.title = `${this.domain.is_active ? "Disable" : "Enable"} Domain?`;
                     this.message = `Are you sure you want to ${this.domain.is_active ? "disable" : "enable"} ${this.domain.domain_name}?`;
                 } else if (this.action === "delete") {
                     this.title = "Delete Domain?";
-                    this.message = `Delete ${this.domain.domain_name} and all user overrides for this domain permanently?`;
+                    this.message = `Delete ${this.domain.domain_name} and all user overrides and domain assets for this domain permanently?`;
                 } else if (this.action === "clear-user") {
                     this.title = "Clear Custom Signature?";
-                    this.message = "Clear your custom signature and revert to the domain's default template?";
+                    this.message = `Clear custom signature for ${this.targetEmail || "this address"} and revert to the domain's default template?`;
                 } else if (this.action === "clear-admin") {
                     this.title = "Clear User Override?";
                     this.message = "Permanently delete this user's custom signature override?";
@@ -657,6 +2117,29 @@
                 } else if (this.action === "restore-revision") {
                     this.title = "Restore Template Revision?";
                     this.message = `Restore ${this.domain.domain_name} master template, footer, and custom attributes to revision (${detail.label})?`;
+                } else if (this.action === "delete-access-user") {
+                    this.title = "Remove Delegated Access?";
+                    this.message = `Revoke all delegated domain admin and multi-signature permissions for ${detail.label}?`;
+                } else if (this.action === "delete-backup") {
+                    this.title = "Delete Backup Archive?";
+                    this.message = `Permanently delete backup file "${detail.label}" from server storage?`;
+                }
+
+                if (this.action === "delete-asset" && this.targetId) {
+                    const assetId = this.targetId;
+                    this.loadingUsage = true;
+                    apiFetch(`/api/assets/${assetId}/usage`)
+                        .then(async (res) => {
+                            if (res.ok && this.show && this.action === "delete-asset" && this.targetId === assetId) {
+                                this.assetUsage = await res.json();
+                            }
+                        })
+                        .catch(() => {})
+                        .finally(() => {
+                            if (this.targetId === assetId) {
+                                this.loadingUsage = false;
+                            }
+                        });
                 }
             },
         };
@@ -672,17 +2155,12 @@
             notify("Domain registered!");
             window.dispatchEvent(new CustomEvent("domain-updated"));
         } else {
-            let detail = "Failed to register domain.";
-            try {
-                const err = await res.json();
-                if (err.detail) detail = err.detail;
-            } catch (_err) {}
-            notify(detail, "error");
+            notify(await readErrorDetail(res, "Failed to register domain."), "error");
         }
     });
 
     window.addEventListener("confirm-action", async (e) => {
-        const { domain, action, targetId } = e.detail;
+        const { domain, action, targetId, targetEmail } = e.detail;
         if (action === "toggle") {
             const res = await apiFetch(`/domains/${domain.id}`, {
                 method: "PUT",
@@ -714,17 +2192,13 @@
                 notify("Failed to delete domain.", "error");
             }
         } else if (action === "clear-user") {
-            const res = await apiFetch("/api/my-signature", { method: "DELETE" });
+            const query = targetEmail ? `?email=${encodeURIComponent(targetEmail)}` : "";
+            const res = await apiFetch(`/api/my-signature${query}`, { method: "DELETE" });
             if (res.ok) {
                 setEditorContent("personal", "");
                 notify("Signature cleared and reverted to domain default!");
             } else {
-                let detail = "Failed to clear signature.";
-                try {
-                    const err = await res.json();
-                    if (err.detail) detail = err.detail;
-                } catch (_err) {}
-                notify(detail, "error");
+                notify(await readErrorDetail(res, "Failed to clear signature."), "error");
             }
         } else if (action === "clear-admin") {
             const res = await apiFetch(`/api/admin/overrides/${targetId}`, { method: "DELETE" });
@@ -733,12 +2207,12 @@
                 window.dispatchEvent(new CustomEvent("refresh-admin-overrides"));
             }
         } else if (action === "delete-asset") {
-            const res = await apiFetch(`/api/admin/assets/${targetId}`, { method: "DELETE" });
+            const res = await apiFetch(`/api/assets/${targetId}`, { method: "DELETE" });
             if (res.ok) {
                 notify("Asset deleted.");
                 window.dispatchEvent(new CustomEvent("assets-updated"));
             } else {
-                notify("Failed to delete asset.", "error");
+                notify(await readErrorDetail(res, "Failed to delete asset."), "error");
             }
         } else if (action === "restore-revision") {
             const res = await apiFetch(`/api/admin/domains/${domain.id}/revisions/${targetId}/restore`, { method: "POST" });
@@ -749,6 +2223,22 @@
                 window.dispatchEvent(new CustomEvent("domain-restored", { detail: updated }));
             } else {
                 notify("Failed to restore revision.", "error");
+            }
+        } else if (action === "delete-access-user") {
+            const res = await apiFetch(`/api/admin/access-control/${targetId}`, { method: "DELETE" });
+            if (res.ok) {
+                notify("Delegated user removed.");
+                window.dispatchEvent(new CustomEvent("access-updated"));
+            } else {
+                notify(await readErrorDetail(res, "Failed to remove user."), "error");
+            }
+        } else if (action === "delete-backup") {
+            const res = await apiFetch(`/api/admin/backups/${encodeURIComponent(targetId)}`, { method: "DELETE" });
+            if (res.ok) {
+                notify("Backup archive deleted.");
+                window.dispatchEvent(new CustomEvent("backups-updated"));
+            } else {
+                notify(await readErrorDetail(res, "Failed to delete backup."), "error");
             }
         }
     });

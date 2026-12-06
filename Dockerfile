@@ -1,9 +1,13 @@
 FROM python:3.12-slim
 
+ARG BUILD_COMMIT=unknown
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DATA_DIR=/data \
-    BRANDING_DIR=/app/branding
+    BRANDING_DIR=/app/branding \
+    OSW_DEPLOY_MODE=docker \
+    OSW_BUILD_COMMIT=${BUILD_COMMIT}
 
 WORKDIR /app
 
@@ -14,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /data /data/assets && chown -R opensigweave:opensigweave /app /data
+RUN mkdir -p /data /data/assets /data/backups /app/branding && chown -R opensigweave:opensigweave /app /data
 
 USER opensigweave
 

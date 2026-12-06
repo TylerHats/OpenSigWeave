@@ -14,7 +14,8 @@ services:
       - "127.0.0.1:8085:8085"
     volumes:
       - ./data:/data
-      - ./branding:/app/branding:ro
+      # Read-write mount allows Global Admins to customize branding in the UI and restore branding from backups:
+      - ./branding:/app/branding
     # Optional: Attach to Mailcow's Docker network so Rspamd can reach
     # http://opensigweave:8085/api/signature directly without public exposure.
     # networks:

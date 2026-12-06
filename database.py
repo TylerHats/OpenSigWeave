@@ -1,20 +1,37 @@
-"""SQLAlchemy models and SQLite engine setup for OpenSigWeave."""
+"""SQLAlchemy models, settings helpers, and SQLite engine setup for OpenSigWeave."""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
-from sqlalchemy import Boolean, Column, Integer, String, Text, create_engine, event
+from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, event
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 DEFAULT_TEMPLATE_HTML = (
     "<p>Best Regards,</p><p><br></p>"
     "<p><strong>{{ first_name }} {{ last_name }}</strong></p>"
     "<p>{{ title }} | {{ domain_name }}</p>"
 )
+
+DEFAULT_APP_SETTINGS: dict[str, str] = {
+    "domain_admin_audit_log_enabled": "true",
+    "upload_max_file_bytes": "1048576",  # 1 MB
+    "upload_max_count_per_user": "0",  # 0 = unlimited
+    "upload_max_user_total_bytes": "10485760",  # 10 MB
+    "upload_max_domain_total_bytes": "52428800",  # 50 MB
+    "backup_schedule_enabled": "false",
+    "backup_schedule_frequency": "daily",  # daily | weekly | interval_hours
+    "backup_schedule_hour_utc": "3",
+    "backup_schedule_weekday": "0",
+    "backup_schedule_interval_hours": "24",
+    "backup_retention_count": "7",
+    "backup_last_run_at": "",
+    "update_channel": "stable",  # stable | alpha
+    "authentik_api_token_enc": "",
+}
 
 Base = declarative_base()
 
@@ -81,21 +98,95 @@ class AuditLogDB(Base):
     actor_email = Column(String, index=True, nullable=False)
     action = Column(String, index=True, nullable=False)
     target = Column(String, nullable=False)
+    domain_name = Column(String, default="", index=True, nullable=False)
     details_json = Column(Text, default="{}", nullable=False)
 
 
 class AssetDB(Base):
-    """Hosted image assets uploaded by administrators."""
+    """Hosted image assets across personal, domain, and global scopes."""
 
     __tablename__ = "assets"
 
     id = Column(Integer, primary_key=True, index=True)
     filename = Column(String, unique=True, index=True, nullable=False)
+    original_filename = Column(String, default="", nullable=False)
     original_name = Column(String, nullable=False)
     content_type = Column(String, nullable=False)
     size_bytes = Column(Integer, nullable=False)
+    original_size_bytes = Column(Integer, default=0, nullable=False)
     uploaded_by = Column(String, nullable=False)
+    scope = Column(String, default="global", index=True, nullable=False)  # personal | domain | global
+    owner_email = Column(String, default="", index=True, nullable=False)
+    domain_id = Column(Integer, ForeignKey("domains.id", ondelete="CASCADE"), index=True, nullable=True)
+    all_domains = Column(Boolean, default=True, nullable=False)
+    visible_to_users = Column(Boolean, default=True, nullable=False)
+    domain_admin_can_edit = Column(Boolean, default=False, nullable=False)
+    counts_toward_quota = Column(Boolean, default=False, nullable=False)
+    width = Column(Integer, default=0, nullable=False)
+    height = Column(Integer, default=0, nullable=False)
+    orig_width = Column(Integer, default=0, nullable=False)
+    orig_height = Column(Integer, default=0, nullable=False)
+    is_animated = Column(Boolean, default=False, nullable=False)
+    edit_params_json = Column(Text, default="{}", nullable=False)
+    edit_version = Column(Integer, default=1, nullable=False)
     created_at = Column(String, default=utc_now_iso, nullable=False)
+    updated_at = Column(String, default=utc_now_iso, nullable=False)
+
+
+class AssetDomainAssignmentDB(Base):
+    """Explicit domain assignment for global-scoped assets when all_domains is False."""
+
+    __tablename__ = "asset_domain_assignments"
+    __table_args__ = (UniqueConstraint("asset_id", "domain_id", name="uq_asset_domain"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), index=True, nullable=False)
+    domain_id = Column(Integer, ForeignKey("domains.id", ondelete="CASCADE"), index=True, nullable=False)
+
+
+class AppSettingDB(Base):
+    """Key-value persistent application configuration managed by Global Admins."""
+
+    __tablename__ = "app_settings"
+
+    key = Column(String, primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_at = Column(String, default=utc_now_iso, nullable=False)
+
+
+class DelegatedUserDB(Base):
+    """Manually assigned Authentik SSO user with delegated domain and/or signature permissions."""
+
+    __tablename__ = "delegated_users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, index=True, nullable=False)
+    notes = Column(Text, default="", nullable=False)
+    created_by = Column(String, default="", nullable=False)
+    created_at = Column(String, default=utc_now_iso, nullable=False)
+    updated_at = Column(String, default=utc_now_iso, nullable=False)
+
+
+class DelegatedUserDomainDB(Base):
+    """Scoped domain-admin grant for a delegated user."""
+
+    __tablename__ = "delegated_user_domains"
+    __table_args__ = (UniqueConstraint("delegated_user_id", "domain_id", name="uq_delegated_user_domain"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    delegated_user_id = Column(Integer, ForeignKey("delegated_users.id", ondelete="CASCADE"), index=True, nullable=False)
+    domain_id = Column(Integer, ForeignKey("domains.id", ondelete="CASCADE"), index=True, nullable=False)
+
+
+class DelegatedUserSignatureDB(Base):
+    """Individual email signature grant for a delegated user."""
+
+    __tablename__ = "delegated_user_signatures"
+    __table_args__ = (UniqueConstraint("delegated_user_id", "target_email", name="uq_delegated_user_signature"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    delegated_user_id = Column(Integer, ForeignKey("delegated_users.id", ondelete="CASCADE"), index=True, nullable=False)
+    target_email = Column(String, index=True, nullable=False)
 
 
 def create_db_engine(database_url: str) -> Engine:
@@ -123,6 +214,56 @@ def create_db_engine(database_url: str) -> Engine:
 def create_session_factory(engine: Engine) -> sessionmaker:
     """Return configured SQLAlchemy sessionmaker."""
     return sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def get_app_settings(db: Session) -> dict[str, str]:
+    """Return merged application settings from DB overlaid onto defaults."""
+    merged = dict(DEFAULT_APP_SETTINGS)
+    rows = db.query(AppSettingDB).all()
+    for row in rows:
+        merged[str(row.key)] = str(row.value)
+    return merged
+
+
+def get_app_setting(db: Session, key: str) -> str:
+    """Fetch a single persistent app setting with default fallback."""
+    row = db.query(AppSettingDB).filter(AppSettingDB.key == key).first()
+    if row is not None:
+        return str(row.value)
+    return DEFAULT_APP_SETTINGS.get(key, "")
+
+
+def set_app_settings(db: Session, updates: dict[str, str]) -> dict[str, str]:
+    """Upsert app settings keys in DB within caller's session/transaction."""
+    now = utc_now_iso()
+    for key, val in updates.items():
+        str_val = str(val)
+        row = db.query(AppSettingDB).filter(AppSettingDB.key == key).first()
+        if row is not None:
+            row.value = str_val
+            row.updated_at = now
+        else:
+            db.add(AppSettingDB(key=key, value=str_val, updated_at=now))
+    db.flush()
+    return get_app_settings(db)
+
+
+def setting_bool(settings_map: dict[str, str], key: str, default: bool = False) -> bool:
+    raw = settings_map.get(key)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def setting_int(settings_map: dict[str, str], key: str, default: int = 0, minimum: int = 0) -> int:
+    raw = settings_map.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return max(val, minimum)
 
 
 def parse_custom_attributes(domain_obj: Optional[DomainDB]) -> list[dict[str, str]]:

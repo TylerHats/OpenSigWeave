@@ -12,6 +12,8 @@ from database import Base, utc_now_iso
 
 logger = logging.getLogger("opensigweave.migrations")
 
+CURRENT_SCHEMA_VERSION = 4
+
 
 def _get_table_columns(conn: Connection, table_name: str) -> set[str]:
     rows = conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
@@ -61,14 +63,12 @@ def _normalize_column_lowercase(
         if not norm_val:
             continue
 
-        # Reserve rows already exact lowercase first or higher priority duplicates.
         is_exact = raw_val == norm_val
         is_preferred = bool(row[2]) if prefer_truthy_col else False
         if norm_val not in seen_targets:
             seen_targets[norm_val] = row_id
         elif is_exact or is_preferred:
             existing_id = seen_targets[norm_val]
-            # Keep existing if it was already exact & preferred, otherwise log collision and skip.
             logger.warning(
                 "Duplicate case-insensitive value in %s.%s for %r (ids %s and %s); keeping id %s.",
                 table,
@@ -105,16 +105,70 @@ def _migration_3_normalize_lowercase(conn: Connection) -> None:
     _normalize_column_lowercase(conn, table="user_overrides", column="user_email", prefer_truthy_col="is_disabled")
 
 
+def _migration_4_v3_1_schema(conn: Connection) -> None:
+    """Add v3.1 columns for domain-scoped audit logs and scoped non-destructive image assets."""
+    audit_cols = _get_table_columns(conn, "audit_logs")
+    if audit_cols and "domain_name" not in audit_cols:
+        conn.execute(text("ALTER TABLE audit_logs ADD COLUMN domain_name TEXT NOT NULL DEFAULT ''"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_logs_domain_name ON audit_logs (domain_name)"))
+
+    asset_cols = _get_table_columns(conn, "assets")
+    if asset_cols:
+        alter_statements: list[tuple[str, str]] = [
+            ("original_filename", "TEXT NOT NULL DEFAULT ''"),
+            ("original_size_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("scope", "TEXT NOT NULL DEFAULT 'global'"),
+            ("owner_email", "TEXT NOT NULL DEFAULT ''"),
+            ("domain_id", "INTEGER NULL REFERENCES domains(id) ON DELETE CASCADE"),
+            ("all_domains", "BOOLEAN NOT NULL DEFAULT 1"),
+            ("visible_to_users", "BOOLEAN NOT NULL DEFAULT 1"),
+            ("domain_admin_can_edit", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("counts_toward_quota", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("width", "INTEGER NOT NULL DEFAULT 0"),
+            ("height", "INTEGER NOT NULL DEFAULT 0"),
+            ("orig_width", "INTEGER NOT NULL DEFAULT 0"),
+            ("orig_height", "INTEGER NOT NULL DEFAULT 0"),
+            ("is_animated", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("edit_params_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("edit_version", "INTEGER NOT NULL DEFAULT 1"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in alter_statements:
+            if col_name not in asset_cols:
+                conn.execute(text(f"ALTER TABLE assets ADD COLUMN {col_name} {col_def}"))
+
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_scope ON assets (scope)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_owner_email ON assets (owner_email)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_assets_domain_id ON assets (domain_id)"))
+
+        conn.execute(
+            text(
+                """
+                UPDATE assets
+                SET scope = 'global',
+                    all_domains = 1,
+                    visible_to_users = 1,
+                    domain_admin_can_edit = 0,
+                    counts_toward_quota = 0,
+                    edit_version = CASE WHEN edit_version IS NULL OR edit_version < 1 THEN 1 ELSE edit_version END
+                WHERE scope = '' OR scope IS NULL
+                """
+            )
+        )
+        conn.execute(text("UPDATE assets SET original_size_bytes = size_bytes WHERE original_size_bytes = 0"))
+        conn.execute(text("UPDATE assets SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL"))
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
     (1, "ensure_v2_columns", _migration_1_ensure_v2_columns),
     (2, "add_footer_custom_attrs_admin_override", _migration_2_add_footer_custom_attrs_admin_override),
     (3, "normalize_lowercase_domains_and_emails", _migration_3_normalize_lowercase),
+    (4, "add_rbac_scoped_assets_settings_and_audit_domain", _migration_4_v3_1_schema),
 ]
 
 
 def run_migrations(engine: Engine) -> None:
     """Create missing tables and apply any unapplied schema migrations."""
-    # Ensure schema_migrations exists before running versioned steps.
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -128,7 +182,6 @@ def run_migrations(engine: Engine) -> None:
             )
         )
 
-    # Create base tables if fresh database (does not alter pre-existing tables).
     Base.metadata.create_all(bind=engine)
 
     with engine.begin() as conn:

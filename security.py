@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
+import os
 import re
 import secrets
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 import nh3
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException, Header, Request, status
+from sqlalchemy.orm import Session
+
+from database import DelegatedUserDB, DelegatedUserDomainDB, DelegatedUserSignatureDB, DomainDB
 
 ALLOWED_TAGS: set[str] = {
     "a",
@@ -139,6 +151,10 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?(?:[0-9a-fA-F]{2
 _ATTR_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _AUTHENTIK_ATTR_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _SAFE_ASSET_FILENAME_RE = re.compile(r"^[a-f0-9]{32}\.(?:png|jpg|jpeg|gif|webp)$")
+_SAFE_ORIG_ASSET_FILENAME_RE = re.compile(r"^orig_[a-f0-9]{32}\.(?:png|jpg|jpeg|gif|webp)$")
+_SAFE_BACKUP_FILENAME_RE = re.compile(r"^osw-backup-[0-9]{8}-[0-9]{6}-[a-z0-9-]+\.tar\.gz$")
+_STABLE_GIT_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?$")
+_HEX_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _EMPTY_HTML_RE = re.compile(r"^(?:<p[^>]*>\s*(?:<br\s*/?>|&nbsp;|\u00a0)?\s*</p>|<div[^>]*>\s*(?:<br\s*/?>|&nbsp;|\u00a0)?\s*</div>|<br\s*/?>|&nbsp;|\s)*$", re.IGNORECASE)
 
 
@@ -345,8 +361,33 @@ def validate_image_bytes(data: bytes, max_bytes: int) -> tuple[str, str]:
 
 
 def is_safe_asset_filename(filename: str) -> bool:
-    """Verify stored asset filename strictly matches generated UUID hex pattern."""
+    """Verify stored active asset filename strictly matches generated UUID hex pattern."""
     return bool(_SAFE_ASSET_FILENAME_RE.match(filename or ""))
+
+
+def is_safe_original_asset_filename(filename: str) -> bool:
+    """Verify immutable original asset filename strictly matches orig_<uuid>.<ext>."""
+    return bool(_SAFE_ORIG_ASSET_FILENAME_RE.match(filename or ""))
+
+
+def is_safe_backup_filename(filename: str) -> bool:
+    """Verify stored backup archive filename matches strict safe naming pattern."""
+    return bool(_SAFE_BACKUP_FILENAME_RE.match(filename or ""))
+
+
+def validate_git_ref(channel: str, ref: str) -> str:
+    """Strictly allowlist git tag or 40-char commit SHA before queuing an update."""
+    cleaned = (ref or "").strip()
+    if channel == "stable":
+        if not _STABLE_GIT_TAG_RE.match(cleaned):
+            raise ValueError("Invalid stable release tag format.")
+        return cleaned
+    if channel == "alpha":
+        lowered = cleaned.lower()
+        if not _HEX_COMMIT_SHA_RE.match(lowered):
+            raise ValueError("Invalid alpha commit SHA format.")
+        return lowered
+    raise ValueError("Unsupported update channel.")
 
 
 def escape_like_pattern(value: str) -> str:
@@ -405,12 +446,134 @@ def require_portal_user(request: Request) -> dict[str, Any]:
     return user
 
 
-def require_admin(request: Request) -> dict[str, Any]:
-    """Require authenticated session with signature-admins role."""
+def require_global_admin(request: Request) -> dict[str, Any]:
+    """Require authenticated session with Authentik global admin role."""
     user = require_portal_user(request)
     if not user.get("is_admin"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admins only")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Global admins only")
     return user
+
+
+# Preserve existing import name as strict global-admin check.
+require_admin = require_global_admin
+
+
+@dataclass
+class AccessContext:
+    """Live per-request RBAC authorization context across all three tiers."""
+
+    user: dict[str, Any]
+    email: str
+    is_global_admin: bool
+    admin_domain_ids: set[int] = field(default_factory=set)
+    admin_domain_names: set[str] = field(default_factory=set)
+    delegated_signature_emails: list[str] = field(default_factory=list)
+    manageable_signature_emails: list[str] = field(default_factory=list)
+
+    @property
+    def is_any_admin(self) -> bool:
+        return self.is_global_admin or bool(self.admin_domain_ids)
+
+    @property
+    def is_scoped_domain_admin(self) -> bool:
+        return (not self.is_global_admin) and bool(self.admin_domain_ids)
+
+
+def build_access_context(user: dict[str, Any], db: Session) -> AccessContext:
+    """Resolve live RBAC grants from SQLite on every request."""
+    try:
+        email = normalize_email(str(user.get("email", "")))
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session email")
+
+    is_global_admin = bool(user.get("is_admin"))
+    if is_global_admin:
+        all_domains = db.query(DomainDB.id, DomainDB.domain_name).all()
+        return AccessContext(
+            user=user,
+            email=email,
+            is_global_admin=True,
+            admin_domain_ids={int(row[0]) for row in all_domains},
+            admin_domain_names={str(row[1]).lower() for row in all_domains},
+            delegated_signature_emails=[],
+            manageable_signature_emails=[email],
+        )
+
+    admin_domain_ids: set[int] = set()
+    admin_domain_names: set[str] = set()
+    delegated_sig_emails: list[str] = []
+
+    delegated = db.query(DelegatedUserDB).filter(DelegatedUserDB.email == email).first()
+    if delegated:
+        domain_rows = (
+            db.query(DomainDB.id, DomainDB.domain_name)
+            .join(DelegatedUserDomainDB, DelegatedUserDomainDB.domain_id == DomainDB.id)
+            .filter(DelegatedUserDomainDB.delegated_user_id == delegated.id)
+            .all()
+        )
+        for did, dname in domain_rows:
+            admin_domain_ids.add(int(did))
+            admin_domain_names.add(str(dname).lower())
+
+        sig_rows = (
+            db.query(DelegatedUserSignatureDB.target_email)
+            .filter(DelegatedUserSignatureDB.delegated_user_id == delegated.id)
+            .order_by(DelegatedUserSignatureDB.target_email.asc())
+            .all()
+        )
+        seen: set[str] = {email}
+        for (raw_sig,) in sig_rows:
+            try:
+                norm_sig = normalize_email(str(raw_sig))
+            except ValueError:
+                continue
+            if norm_sig not in seen:
+                seen.add(norm_sig)
+                delegated_sig_emails.append(norm_sig)
+
+    return AccessContext(
+        user=user,
+        email=email,
+        is_global_admin=False,
+        admin_domain_ids=admin_domain_ids,
+        admin_domain_names=admin_domain_names,
+        delegated_signature_emails=delegated_sig_emails,
+        manageable_signature_emails=[email, *delegated_sig_emails],
+    )
+
+
+def assert_domain_access(
+    ctx: AccessContext,
+    *,
+    domain_id: Optional[int] = None,
+    domain_name: Optional[str] = None,
+) -> None:
+    """Enforce that caller holds Global Admin or Scoped Domain Admin permission for target domain."""
+    if ctx.is_global_admin:
+        return
+    if domain_id is not None and int(domain_id) in ctx.admin_domain_ids:
+        return
+    if domain_name is not None:
+        if domain_name.strip().lower() in ctx.admin_domain_names:
+            return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You do not have administrative permission for this domain.",
+    )
+
+
+def assert_signature_access(ctx: AccessContext, target_email: str) -> str:
+    """Validate and authorize user portal access to a target signature email."""
+    try:
+        norm = normalize_email(target_email)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    if norm not in ctx.manageable_signature_emails:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to manage signatures for that email address.",
+        )
+    return norm
 
 
 def verify_engine_key(
@@ -421,3 +584,68 @@ def verify_engine_key(
     expected_key = request.app.state.settings.engine_api_key
     if not expected_key or not x_engine_key or not hmac.compare_digest(x_engine_key, expected_key):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized Engine Request")
+
+
+_APP_SECRET_PREFIX = "enc:v1:"
+_APP_SECRET_AAD = b"osw-secret-v1"
+
+
+def _derive_app_secret_key(secret_key: str) -> bytes:
+    return hashlib.sha256(b"opensigweave:app-secret:v1:" + secret_key.encode("utf-8")).digest()
+
+
+def encrypt_app_secret(plaintext: str, secret_key: str) -> str:
+    """Encrypt sensitive UI-stored secrets using AES-256-GCM keyed from SECRET_KEY."""
+    cleaned = (plaintext or "").strip()
+    if not cleaned:
+        return ""
+    key = _derive_app_secret_key(secret_key)
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(key).encrypt(nonce, cleaned.encode("utf-8"), _APP_SECRET_AAD)
+    return _APP_SECRET_PREFIX + base64.b64encode(nonce + ciphertext).decode("ascii")
+
+
+def decrypt_app_secret(encoded: str, secret_key: str) -> str:
+    """Decrypt UI-stored AES-256-GCM secret; returns empty string cleanly if blank or invalid."""
+    raw = (encoded or "").strip()
+    if not raw or not raw.startswith(_APP_SECRET_PREFIX):
+        return ""
+    try:
+        blob = base64.b64decode(raw[len(_APP_SECRET_PREFIX) :])
+        if len(blob) < 28:
+            return ""
+        nonce, ciphertext = blob[:12], blob[12:]
+        key = _derive_app_secret_key(secret_key)
+        plain = AESGCM(key).decrypt(nonce, ciphertext, _APP_SECRET_AAD)
+        return plain.decode("utf-8")
+    except (InvalidTag, ValueError):
+        return ""
+
+
+class SlidingWindowRateLimiter:
+    """Lightweight thread-safe in-memory sliding-window rate limiter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._events: dict[str, deque[float]] = {}
+
+    def check(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
+        """Record an attempt if allowed; return (allowed, retry_after_seconds)."""
+        now = time.monotonic()
+        cutoff = now - float(window_seconds)
+        with self._lock:
+            dq = self._events.get(key)
+            if dq is None:
+                dq = deque()
+                self._events[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                retry_after = max(1, int(dq[0] + float(window_seconds) - now) + 1)
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()

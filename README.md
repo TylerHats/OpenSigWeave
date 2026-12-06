@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.0.1"><img src="https://img.shields.io/badge/Release-v3.0.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.0.1" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.1.0" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -45,8 +45,11 @@ flowchart LR
 | **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers & attachments), flat `text/plain` → `multipart/alternative` upgrades, flat `text/html` injection, S/MIME & PGP skipping, inline reply placement, mobile sign-off stripping, and whitespace normalization. |
 | **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
 | **Domain Governance & Footers** | Per-domain **Domain-Wide Footers** appended below signatures (or standalone) that honor user kill switches; strict `allow_overrides` enforcement (`set_by_admin` overrides remain supported); per-user kill switches for service accounts (`noreply@`, `billing@`). |
-| **Security Hardening** | Full RBAC on all admin/domain/override routes, CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews (HTML/Plain Text, Light/Dark, Desktop/Mobile), strict CSP with self-hosted Quill 2 & Alpine.js, `SECRET_KEY` enforcement, constant-time `X-Engine-Key` checks, and verified Authentik TLS. |
-| **Operations & Diagnostics** | **Test Lookup (Dry Run)** simulator, **Hosted Image Assets** uploader (PNG/JPEG/GIF/WebP via clean HTTPS URLs instead of base64), **Template Revision History** with one-click rollback, **Audit Log**, `/healthz` endpoint, and automatic SQLite schema migrations. |
+| **Security Hardening** | **Three-tier RBAC** (Global Admins, Scoped Domain Admins, Multi-Signature Delegated Users), CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews, strict CSP with self-hosted Quill 2 & Alpine.js, `SECRET_KEY` enforcement, constant-time `X-Engine-Key` checks, AES-256-GCM encrypted UI settings, sliding-window rate limits, CSV formula-injection escaping, and verified Authentik TLS. |
+| **Access Control & Delegation** | **Global-Admin-only Access Control** lets one Authentik SSO user manage delegated individual email signatures via dropdown and/or act as a scoped Domain Admin for specific domains, with live Authentik email/group verification and flagged/disabled Global Admin protection. |
+| **Assets, Branding & Crop Editor** | Scoped image bins (**Personal**, **Domain**, **Global**) with configurable upload/storage quotas, **UI Branding Editor** (App Name, Color, Logo, Favicon), EXIF stripping, **Non-Destructive Crop / Rotate / Flip / Resize Modal** (with dark/light transparency checkerboards & signature width presets), **In-Use Deletion Warnings**, and Global Admin **Orphan Asset Cleanup**. |
+| **Backups & Self-Updates** | WAL-safe SQLite + asset + branding snapshots, automated backup scheduler with retention pruning, pre-restore **Archive Inspector**, opt-in **AES-256-GCM encrypted exports** including `.env`, hardened archive restore, and built-in **Stable / Alpha Self-Updates** with live restart polling, systemd `ReadWritePaths` handling, and Mailcow `opensigweave.lua` change alerts / auto-sync. |
+| **Operations & Diagnostics** | **Test Lookup (Dry Run)** simulator, **Template Revision History** with one-click rollback, domain-filtered & searchable **Audit Log** with CSV/JSON export (toggleable for Domain Admins), `/healthz` endpoint, UI-configurable Authentik API token, and automatic SQLite schema migrations. |
 
 ---
 
@@ -73,7 +76,7 @@ New outbound messages are supported across **all** mail clients. When **Enable E
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.0.1`).
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.1.0`).
 
 1. **Generate required secrets and create `.env`:**
    ```bash
@@ -94,7 +97,7 @@ Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/
      -e DATA_DIR=/data \
      -e BRANDING_DIR=/app/branding \
      -v "$(pwd)/data:/data" \
-     -v "$(pwd)/branding:/app/branding:ro" \
+     -v "$(pwd)/branding:/app/branding" \
      tylerhats/opensigweave:latest
    ```
 
@@ -132,7 +135,7 @@ Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/
          - "127.0.0.1:8085:8085"
        volumes:
          - ./data:/data
-         - ./branding:/app/branding:ro
+         - ./branding:/app/branding
        # Optional: Connect to Mailcow's internal Docker network so Rspamd talks
        # directly to http://opensigweave:8085/api/signature without public exposure:
        # networks:
@@ -204,7 +207,7 @@ Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/
    PrivateTmp=true
    ProtectSystem=strict
    ProtectHome=true
-   ReadWritePaths=/var/lib/opensigweave
+   ReadWritePaths=/var/lib/opensigweave /opt/OpenSigWeave/branding
 
    [Install]
    WantedBy=multi-user.target
@@ -216,6 +219,12 @@ Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/
    sudo systemctl enable --now opensigweave
    curl -fsS http://127.0.0.1:8085/healthz
    ```
+
+6. *(Optional, Bare-Metal Self-Updates & Auto-Lua Sync)* Install the root-owned systemd PathExists updater watcher (zero `sudo` granted to the web process):
+   ```bash
+   sudo bash scripts/install-updater.sh
+   ```
+   Edit `/etc/opensigweave-updater.conf` and set `AUTO_UPDATE_RSPAMD_LUA="true"` if OpenSigWeave runs alongside Mailcow and should automatically sync `rspamd/opensigweave.lua` (preserving `messagebus:syslog` ownership) and restart `rspamd-mailcow` when updates touch the Lua engine. `scripts/install-updater.sh` also installs a systemd drop-in (`/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf`) granting `ReadWritePaths` to both `DATA_DIR` and `BRANDING_DIR` for UI Branding edits and restores.
 
 ---
 
@@ -298,9 +307,12 @@ server {
 | `AUTHENTIK_URL` | Yes | — | Base URL of your Authentik instance (e.g., `https://auth.yourdomain.com`). |
 | `AUTHENTIK_SLUG` | Yes | — | Authentik application slug. |
 | `CLIENT_ID` / `CLIENT_SECRET` | Yes | — | OIDC provider credentials. |
-| `AUTHENTIK_API_TOKEN` | Yes | — | Read-only Authentik Service Account API token. |
-| `DATA_DIR` | No | `.` (`/data` in Docker) | Directory holding `opensigweave.db` and `assets/`. |
-| `BRANDING_DIR` | No | `branding` (`/app/branding`) | Directory containing optional `logo.png`, `favicon.ico`, and `settings.json`. |
+| `AUTHENTIK_API_TOKEN` | Recommended | — | Read-only Authentik Service Account API token (or configure encrypted via **Admin → Branding & Settings** when omitted from `.env`). |
+| `DATA_DIR` | No | `.` (`/data` in Docker) | Directory holding `opensigweave.db`, `assets/`, and `backups/`. |
+| `BRANDING_DIR` | No | `branding` (`/app/branding`) | Writable directory containing optional `logo.png`, `favicon.ico`, and `settings.json`. |
+| `ENV_FILE_PATH` | No | `.env` | Path to `.env` for encrypted backup exports & bare-metal restores. |
+| `GITHUB_TOKEN` | No | — | Optional GitHub PAT for higher API rate limits when checking updates. |
+| `UPDATE_WEBHOOK_URL` / `UPDATE_WEBHOOK_TOKEN` | No | — | Optional external webhook/Watchtower endpoint for Docker update triggers (no Docker socket needed). |
 | `AUTHENTIK_CA_BUNDLE` | No | — | Custom CA certificate path for internal Authentik TLS verification. |
 | `AUTHENTIK_CACHE_TTL` | No | `300` | Seconds to cache Authentik user lookups (with stale fallback on error). |
 | `SESSION_HTTPS_ONLY` | No | `true` | Enforce `Secure` flag on session cookies (`false` only for local HTTP dev). |
@@ -321,6 +333,14 @@ server {
   ```
 * **Domain-Wide Footers:** Configure a mandatory disclaimer in each domain's second editor. Footers append below any master or user signature (or render standalone if no main signature exists) and automatically stay off when a user override has the kill switch enabled.
 * **Hosted Images:** Upload logos under **Admin → Image Assets** and insert via **Insert Image** so outgoing messages use reliable HTTPS URLs instead of base64 data URIs.
+
+---
+
+## 🔄 Upgrading to v3.1.0
+
+1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema v4 (`delegated_access`, `asset_domains`, `app_settings`, asset metadata/edit params, and extended indexes) without data loss.
+2. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/` and auto-synced Mailcow Lua files keep `messagebus:syslog` ownership.
+3. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.1.0` (or `:latest`).
 
 ---
 

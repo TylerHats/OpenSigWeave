@@ -110,6 +110,20 @@ class AuthentikClient:
         self._cache_enabled = settings.authentik_cache_ttl > 0
         self._cache: TTLCache[str, Optional[dict[str, Any]]] = TTLCache(maxsize=2048, ttl=ttl)
         self._stale_cache: dict[str, dict[str, Any]] = {}
+        self._runtime_token: str = ""
+
+    @property
+    def effective_token(self) -> str:
+        return self._settings.authentik_api_token or self._runtime_token
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._settings.authentik_url and self.effective_token)
+
+    def set_runtime_token(self, token: str) -> None:
+        self._runtime_token = (token or "").strip()
+        self._cache.clear()
+        self._stale_cache.clear()
 
     @property
     def cache_size(self) -> int:
@@ -133,12 +147,12 @@ class AuthentikClient:
             cached = self._cache[norm_email]
             return AuthentikLookupResult(user_data=cached, status="cache_hit" if cached is not None else "not_found")
 
-        if not self._settings.authentik_api_configured:
+        if not self.is_configured:
             return AuthentikLookupResult(user_data=None, status="unconfigured")
 
         url = f"{self._settings.authentik_url}/api/v3/core/users/"
         headers = {
-            "Authorization": f"Bearer {self._settings.authentik_api_token}",
+            "Authorization": f"Bearer {self.effective_token}",
             "Accept": "application/json",
         }
 
@@ -161,10 +175,19 @@ class AuthentikClient:
                         continue
                     candidate_email = str(candidate.get("email") or "").strip().lower()
                     if candidate_email == norm_email:
+                        raw_groups = candidate.get("groups_obj")
+                        parsed_groups: Optional[list[str]] = None
+                        if isinstance(raw_groups, list):
+                            parsed_groups = [
+                                str(g.get("name")).strip()
+                                for g in raw_groups
+                                if isinstance(g, dict) and g.get("name")
+                            ]
                         matched_user = {
                             "name": candidate.get("name", "") or "",
                             "email": candidate_email,
                             "attributes": candidate.get("attributes") if isinstance(candidate.get("attributes"), dict) else {},
+                            "groups": parsed_groups,
                         }
                         break
 
@@ -182,3 +205,47 @@ class AuthentikClient:
         if norm_email in self._stale_cache:
             return AuthentikLookupResult(user_data=self._stale_cache[norm_email], status="stale_fallback")
         return AuthentikLookupResult(user_data=None, status="error")
+
+    async def is_user_in_group(
+        self,
+        email: str,
+        group_name: str,
+        *,
+        bypass_cache: bool = False,
+    ) -> Optional[bool]:
+        """Check whether an Authentik user belongs to a specific group, or None if indeterminate."""
+        if not self.is_configured or not group_name:
+            return None
+        lookup = await self.fetch_user(email, bypass_cache=bypass_cache)
+        if not lookup.user_data:
+            return None
+        groups = lookup.user_data.get("groups")
+        if not isinstance(groups, list):
+            return None
+        return group_name in groups
+
+    async def test_connection(self, token_override: Optional[str] = None) -> dict[str, Any]:
+        """Verify Authentik API base URL and service token connectivity."""
+        if not self._settings.authentik_url:
+            return {"ok": False, "status_code": 0, "detail": "AUTHENTIK_URL is not configured."}
+        token = (token_override if token_override is not None else self.effective_token).strip()
+        if not token:
+            return {"ok": False, "status_code": 0, "detail": "Authentik API token is not set."}
+
+        url = f"{self._settings.authentik_url}/api/v3/core/users/"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        try:
+            resp = await self._client.get(url, params={"page_size": 1}, headers=headers)
+            if resp.status_code == 200:
+                return {"ok": True, "status_code": 200, "detail": "Authentik API connection verified cleanly."}
+            return {
+                "ok": False,
+                "status_code": resp.status_code,
+                "detail": f"Authentik API returned HTTP {resp.status_code}. Check token permissions (view_user).",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status_code": 0,
+                "detail": f"Failed to reach Authentik API: {exc.__class__.__name__}",
+            }

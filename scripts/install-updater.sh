@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Please run as root (e.g. sudo bash scripts/install-updater.sh)"
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+APP_DIR="${APP_DIR:-$REPO_DIR}"
+DATA_DIR="${DATA_DIR:-/var/lib/opensigweave}"
+BRANDING_DIR="${BRANDING_DIR:-${APP_DIR}/branding}"
+SERVICE_NAME="${SERVICE_NAME:-opensigweave}"
+APP_USER="${APP_USER:-opensigweave}"
+HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8085/healthz}"
+AUTO_UPDATE_RSPAMD_LUA="${AUTO_UPDATE_RSPAMD_LUA:-false}"
+MAILCOW_DIR="${MAILCOW_DIR:-/opt/mailcow-dockerized}"
+
+CONF_FILE="/etc/opensigweave-updater.conf"
+if [[ ! -f "$CONF_FILE" ]]; then
+    cat >"$CONF_FILE" <<EOF
+# Configuration for /usr/local/sbin/opensigweave-update.sh
+APP_DIR="${APP_DIR}"
+DATA_DIR="${DATA_DIR}"
+BRANDING_DIR="${BRANDING_DIR}"
+SERVICE_NAME="${SERVICE_NAME}"
+APP_USER="${APP_USER}"
+HEALTH_URL="${HEALTH_URL}"
+# Set to "true" to automatically copy updated rspamd/opensigweave.lua into Mailcow and restart rspamd-mailcow:
+AUTO_UPDATE_RSPAMD_LUA="${AUTO_UPDATE_RSPAMD_LUA}"
+MAILCOW_DIR="${MAILCOW_DIR}"
+EOF
+    chmod 644 "$CONF_FILE"
+fi
+
+# Source effective config so paths below match administrator overrides.
+# shellcheck disable=SC1090
+source "$CONF_FILE"
+
+install -m 755 -o root -g root "${SCRIPT_DIR}/opensigweave-update.sh" /usr/local/sbin/opensigweave-update.sh
+
+sed "s|/var/lib/opensigweave/update-request.json|${DATA_DIR}/update-request.json|g" \
+    "${SCRIPT_DIR}/opensigweave-updater.path" >/etc/systemd/system/opensigweave-updater.path
+install -m 644 -o root -g root "${SCRIPT_DIR}/opensigweave-updater.service" /etc/systemd/system/opensigweave-updater.service
+
+mkdir -p "${DATA_DIR}/assets" "${DATA_DIR}/backups" "${BRANDING_DIR}"
+chown -R "${APP_USER}:${APP_USER}" "${DATA_DIR}" "${BRANDING_DIR}"
+chmod 750 "${DATA_DIR}" "${BRANDING_DIR}"
+
+# Ensure hardened main service sandbox grants R/W access to DATA_DIR and BRANDING_DIR
+DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
+mkdir -p "${DROPIN_DIR}"
+cat >"${DROPIN_DIR}/10-branding-rw.conf" <<EOF
+[Service]
+ReadWritePaths=${DATA_DIR} ${BRANDING_DIR}
+EOF
+chmod 644 "${DROPIN_DIR}/10-branding-rw.conf"
+
+PY_BIN="${APP_DIR}/venv/bin/python"
+if [[ ! -x "$PY_BIN" ]]; then
+    PY_BIN="python3"
+fi
+
+"$PY_BIN" - "${DATA_DIR}/updater-capabilities.json" "${AUTO_UPDATE_RSPAMD_LUA}" "${APP_USER}" <<'PY'
+import json, os, pwd, sys
+from datetime import datetime, timezone
+cap_file, auto_lua, app_user = sys.argv[1:4]
+payload = {
+    "updater_installed": True,
+    "auto_lua_enabled": auto_lua.strip().lower() in {"1", "true", "yes", "on"},
+    "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+with open(cap_file, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+os.chmod(cap_file, 0o644)
+try:
+    pw = pwd.getpwnam(app_user)
+    os.chown(cap_file, pw.pw_uid, pw.pw_gid)
+except KeyError:
+    pass
+PY
+
+systemctl daemon-reload
+systemctl enable --now opensigweave-updater.path
+if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    systemctl restart "${SERVICE_NAME}"
+fi
+
+echo "OpenSigWeave systemd updater installed cleanly."
+echo " - Config: $CONF_FILE"
+echo " - Drop-in: ${DROPIN_DIR}/10-branding-rw.conf"
+echo " - Watcher: opensigweave-updater.path"
+echo " - Branding R/W dir: $BRANDING_DIR"

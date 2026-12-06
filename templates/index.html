@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% if app_name %}{{ app_name }}{% else %}OpenSigWeave{% endif %}</title>
-    {% if has_favicon %}<link rel="icon" href="/branding/favicon.ico" type="image/x-icon">{% endif %}
+    <link id="osw-favicon" rel="icon" {% if has_favicon %}href="/branding/favicon.ico?v={{ favicon_version }}"{% else %}disabled{% endif %} type="image/x-icon">
 
     <link href="/static/css/tailwind.css" rel="stylesheet">
     <link href="/static/vendor/quill.snow.css" rel="stylesheet">
@@ -34,7 +34,7 @@
 <body class="bg-gray-900 text-gray-100 font-sans antialiased" x-data="appShell()">
 
     <!-- Toast Notifications -->
-    <div x-data="{ toasts: [] }" @notify.window="toasts.push({id: Date.now() + Math.random(), msg: $event.detail.msg, type: $event.detail.type || 'success'}); setTimeout(() => { toasts.shift() }, 2900)" class="fixed bottom-5 right-5 z-[100] flex flex-col gap-2 pointer-events-none">
+    <div x-data="{ toasts: [] }" @notify.window="toasts.push({id: Date.now() + Math.random(), msg: $event.detail.msg, type: $event.detail.type || 'success'}); setTimeout(() => { toasts.shift() }, 3200)" class="fixed bottom-5 right-5 z-[120] flex flex-col gap-2 pointer-events-none">
         <template x-for="toast in toasts" :key="toast.id">
             <div class="animate-toast px-4 py-3 rounded shadow-lg text-white font-medium text-sm pointer-events-auto flex items-center gap-2" :class="toast.type === 'error' ? 'bg-red-600' : 'bg-green-600'"><span x-text="toast.msg"></span></div>
         </template>
@@ -43,14 +43,21 @@
     <!-- Top Navigation -->
     <nav class="bg-gray-800 border-b border-gray-700 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-center space-x-4">
-            {% if has_logo %}<img src="/branding/logo.png" alt="Company Logo" class="h-8 w-auto max-w-[250px] object-contain">{% endif %}
-            {% if app_name %}<div class="text-xl font-bold tracking-wider" style="color: {{ app_color }};">{{ app_name }}</div>{% endif %}
+            <img x-show="branding.has_logo" :src="branding.has_logo ? ('/branding/logo.png?v=' + (branding.logo_version || 0)) : ''" alt="Company Logo" class="h-8 w-auto max-w-[250px] object-contain" {% if not has_logo %}style="display: none;"{% endif %}>
+            <div x-show="branding.app_name" class="text-xl font-bold tracking-wider" :style="'color: ' + (branding.app_color || '#60a5fa')" x-text="branding.app_name || 'OpenSigWeave'">{{ app_name }}</div>
         </div>
         <div class="flex items-center space-x-4 sm:space-x-6">
             <div class="flex space-x-2 bg-gray-900 rounded-lg p-1">
-                <button @click="switchTab('personal')" :class="tab === 'personal' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition">My Signature</button>
-                {% if is_admin %}
-                <button @click="switchTab('admin')" :class="tab === 'admin' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-2">Admin</button>
+                <button type="button" @click="switchTab('personal')" :class="tab === 'personal' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition">My Signature</button>
+                {% if is_any_admin %}
+                <button type="button" @click="switchTab('admin')" :class="tab === 'admin' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-4 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-2">
+                    <span>Admin</span>
+                    {% if is_global_admin %}
+                    <span class="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-blue-900/70 text-blue-300 border border-blue-700">Global</span>
+                    {% else %}
+                    <span class="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-indigo-900/70 text-indigo-300 border border-indigo-700">Domain</span>
+                    {% endif %}
+                </button>
                 {% endif %}
             </div>
             <div class="h-6 w-px bg-gray-600"></div>
@@ -67,129 +74,199 @@
     <div class="max-w-7xl mx-auto p-6 mt-2">
 
         <!-- PERSONAL TAB -->
-        <div x-show="tab === 'personal'" style="display: none;" class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <div class="space-y-6">
-                <!-- Profile Data Card -->
-                <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
-                    <div class="flex items-center justify-between mb-4">
-                        <h2 class="text-lg font-semibold text-white">Your Profile Data</h2>
-                        <button @click="refreshProfile()" :disabled="refreshingProfile" class="text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-blue-300 px-2.5 py-1 rounded border border-gray-600 transition">
-                            <span x-text="refreshingProfile ? 'Refreshing...' : 'Refresh Profile'"></span>
-                        </button>
+        <div x-show="tab === 'personal'" style="display: none;" class="space-y-6">
+
+            <!-- Multi-Signature Email Switcher -->
+            <template x-if="manageableEmails.length > 1">
+                <div class="bg-gray-800 rounded-lg p-4 border border-blue-800/60 flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                        <h2 class="text-sm font-semibold text-blue-300 uppercase tracking-wider">Managing Email Signature For</h2>
+                        <p class="text-xs text-gray-400">You have delegated permission to manage multiple email addresses from this portal.</p>
                     </div>
-                    <div class="space-y-2.5 text-sm text-gray-300 mb-6">
-                        <p><span class="font-medium text-gray-400 w-24 inline-block">Name:</span> <span x-text="(profile.first_name + ' ' + profile.last_name).trim() || 'Not Set'"></span></p>
-                        <p><span class="font-medium text-gray-400 w-24 inline-block">Email:</span> <span x-text="profile.email"></span></p>
-                        <p><span class="font-medium text-gray-400 w-24 inline-block">Title:</span> <span x-text="profile.title || 'Not Set'"></span></p>
-                        <p><span class="font-medium text-gray-400 w-24 inline-block">Phone:</span> <span x-text="profile.phone || 'Not Set'"></span></p>
-                        <template x-for="attr in customAttrs" :key="attr.key">
-                            <p><span class="font-medium text-gray-400 w-24 inline-block" x-text="attr.label + ':'"></span> <span x-text="attr.value || 'Not Set'"></span></p>
+                    <select x-model="activeTargetEmail" @change="switchTargetEmail(activeTargetEmail)" class="bg-gray-900 border border-gray-600 rounded-lg px-4 py-2 text-sm text-white focus:outline-none focus:border-blue-500 min-w-[280px]">
+                        <template x-for="item in manageableEmails" :key="item.email">
+                            <option :value="item.email" x-text="item.is_primary ? (item.email + ' (Primary)') : (item.email + ' (Delegated)')"></option>
                         </template>
-                    </div>
-                    <a href="{{ authentik_settings_url }}" target="_blank" rel="noopener noreferrer" class="w-full block text-center bg-gray-700 hover:bg-gray-600 text-white py-2 rounded transition text-sm border border-gray-600">Edit Profile in Authentik ↗</a>
+                    </select>
                 </div>
+            </template>
 
-                <!-- Available Variables Card -->
-                <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
-                    <div class="flex items-center justify-between mb-3">
-                        <h2 class="text-lg font-semibold text-white">Available Variables</h2>
-                        <button @click="$dispatch('open-guide')" class="text-xs bg-blue-900/50 hover:bg-blue-800/60 text-blue-300 border border-blue-700 px-2.5 py-1 rounded-full transition flex items-center gap-1">
-                            <span>?</span><span>Editor Guide</span>
-                        </button>
-                    </div>
-                    <p class="text-xs text-gray-400 mb-3">Click any variable to copy its placeholder.</p>
-                    <ul class="space-y-1.5 text-sm font-mono text-blue-300 bg-gray-900 p-3 rounded border border-gray-700">
-                        <template x-for="token in availableVariableTokens" :key="token.key">
-                            <li @click="copyVariable(token.key)" class="cursor-pointer hover:bg-gray-800 px-2 py-1 rounded flex items-center justify-between transition">
-                                <span x-text="formatVarToken(token.key)"></span>
-                                <span class="text-[11px] font-sans text-gray-500" x-text="token.label"></span>
-                            </li>
-                        </template>
-                    </ul>
-                </div>
-            </div>
-
-            <!-- Personal Editor + Default Read-only Domain Preview -->
-            <div class="lg:col-span-2 space-y-6">
-                <div class="relative bg-gray-800 rounded-lg shadow border border-gray-700 flex flex-col overflow-hidden">
-                    {% if not can_edit %}
-                    <div class="absolute inset-0 z-10 bg-gray-900/80 backdrop-blur-sm flex flex-col items-center justify-center p-8 text-center rounded-lg">
-                        <svg class="w-12 h-12 text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
-                        <h3 class="text-xl font-bold text-white mb-2">Editing Disabled</h3>
-                        <p class="text-gray-300 max-w-md">{{ lock_reason }}</p>
-                    </div>
-                    {% endif %}
-
-                    <div class="p-4 border-b border-gray-700 flex flex-wrap gap-2 justify-between items-center bg-gray-800">
-                        <h2 class="text-lg font-semibold text-white">Custom Override Signature</h2>
-                        <div class="flex gap-2">
-                            <button type="button" @click="$dispatch('open-confirm', { action: 'clear-user' })" class="bg-red-600 hover:bg-red-500 text-white px-4 py-1.5 rounded text-sm transition shadow" {% if not can_edit %}disabled{% endif %}>Clear Override</button>
-                            <button type="button" @click="saveUserSignature()" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded text-sm transition shadow" {% if not can_edit %}disabled{% endif %}>Save Override</button>
-                        </div>
-                    </div>
-
-                    <div class="relative bg-gray-900 p-4">
-                        <div id="user-quill-lock" class="hidden absolute inset-4 z-20 bg-gray-900/95 backdrop-blur flex flex-col items-center justify-center text-center rounded shadow-lg border border-gray-700">
-                            <svg class="w-10 h-10 text-yellow-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
-                            <h3 class="text-lg font-bold text-white">Advanced Layout Detected</h3>
-                            <p class="text-sm text-gray-300 mt-1 max-w-sm">This signature contains tables or advanced HTML. Visual editing is locked to prevent layout loss.</p>
-                            <p class="text-xs text-gray-400 mt-3">Use the Advanced HTML editor below to make changes.</p>
-                        </div>
-                        <div id="quill-editor" class="h-[300px]"></div>
-                    </div>
-
-                    <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700">
-                        <div class="flex flex-wrap gap-2 justify-between items-center px-4 py-3">
-                            <button @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
-                                <svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
-                                Advanced: Edit Raw HTML
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div class="space-y-6">
+                    <!-- Profile Data Card -->
+                    <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
+                        <div class="flex items-center justify-between mb-4">
+                            <h2 class="text-lg font-semibold text-white">Profile Data</h2>
+                            <button type="button" @click="refreshProfile()" :disabled="refreshingProfile" class="text-xs bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-blue-300 px-2.5 py-1 rounded border border-gray-600 transition">
+                                <span x-text="refreshingProfile ? 'Refreshing...' : 'Refresh Profile'"></span>
                             </button>
-                            <div class="flex flex-wrap gap-2">
-                                <button @click="$dispatch('open-image-picker', 'personal')" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
-                                <button @click="$dispatch('open-sanitizer', 'personal')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-1.5">
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>Import HTML
-                                </button>
-                                <button @click="$dispatch('open-preview', { mode: 'personal', html: document.getElementById('raw-html-editor').value })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Preview Signature</button>
+                        </div>
+                        <div class="space-y-2.5 text-sm text-gray-300 mb-6">
+                            <p><span class="font-medium text-gray-400 w-24 inline-block">Name:</span> <span x-text="(profile.first_name + ' ' + profile.last_name).trim() || 'Not Set'"></span></p>
+                            <p><span class="font-medium text-gray-400 w-24 inline-block">Email:</span> <span x-text="profile.email"></span></p>
+                            <p><span class="font-medium text-gray-400 w-24 inline-block">Title:</span> <span x-text="profile.title || 'Not Set'"></span></p>
+                            <p><span class="font-medium text-gray-400 w-24 inline-block">Phone:</span> <span x-text="profile.phone || 'Not Set'"></span></p>
+                            <template x-for="attr in customAttrs" :key="attr.key">
+                                <p><span class="font-medium text-gray-400 w-24 inline-block" x-text="attr.label + ':'"></span> <span x-text="attr.value || 'Not Set'"></span></p>
+                            </template>
+                        </div>
+                        <a href="{{ authentik_settings_url }}" target="_blank" rel="noopener noreferrer" class="w-full block text-center bg-gray-700 hover:bg-gray-600 text-white py-2 rounded transition text-sm border border-gray-600">Edit Profile in Authentik ↗</a>
+                    </div>
+
+                    <!-- Available Variables Card -->
+                    <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
+                        <div class="flex items-center justify-between mb-3">
+                            <h2 class="text-lg font-semibold text-white">Available Variables</h2>
+                            <button type="button" @click="$dispatch('open-guide')" class="text-xs bg-blue-900/50 hover:bg-blue-800/60 text-blue-300 border border-blue-700 px-2.5 py-1 rounded-full transition flex items-center gap-1">
+                                <span>?</span><span>Editor Guide</span>
+                            </button>
+                        </div>
+                        <p class="text-xs text-gray-400 mb-3">Click any variable to copy its placeholder.</p>
+                        <ul class="space-y-1.5 text-sm font-mono text-blue-300 bg-gray-900 p-3 rounded border border-gray-700">
+                            <template x-for="token in availableVariableTokens" :key="token.key">
+                                <li @click="copyVariable(token.key)" class="cursor-pointer hover:bg-gray-800 px-2 py-1 rounded flex items-center justify-between transition">
+                                    <span x-text="formatVarToken(token.key)"></span>
+                                    <span class="text-[11px] font-sans text-gray-500" x-text="token.label"></span>
+                                </li>
+                            </template>
+                        </ul>
+                    </div>
+
+                    <!-- Personal Image Assets Card -->
+                    <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700 space-y-4" x-data="personalAssetsPanel()" @personal-assets-refresh.window="load()" @assets-updated.window="load()" @signature-target-changed.window="load($event.detail)">
+                        <div class="flex items-center justify-between gap-2">
+                            <div>
+                                <h2 class="text-lg font-semibold text-white">My Images</h2>
+                                <p class="text-xs text-gray-400" x-text="quotaSummaryText"></p>
+                            </div>
+                            <input type="file" x-ref="personalFileInput" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" @change="upload($event)" class="hidden">
+                            <button type="button" @click="$refs.personalFileInput.click()" :disabled="uploading || !canUpload" :title="canUpload ? 'Upload a personal signature image' : 'Uploads locked while all accessible signatures prohibit custom edits'" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-white px-3 py-1.5 rounded text-xs font-medium transition">
+                                <span x-text="uploading ? 'Uploading...' : '+ Upload'"></span>
+                            </button>
+                        </div>
+
+                        <div x-show="!canUpload" class="text-xs text-yellow-300 bg-yellow-900/30 border border-yellow-700/60 rounded p-2.5">
+                            Uploads are locked because none of your accessible signatures currently allow custom overrides.
+                        </div>
+
+                        <div class="space-y-2 max-h-72 overflow-y-auto pr-1">
+                            <template x-for="asset in personalAssets" :key="asset.id">
+                                <div class="bg-gray-900 border border-gray-700 rounded-lg p-2.5 flex items-center gap-3">
+                                    <div class="w-12 h-12 bg-white rounded flex items-center justify-center p-1 shrink-0">
+                                        <img :src="asset.url" :alt="asset.original_name" class="max-h-full max-w-full object-contain">
+                                    </div>
+                                    <div class="min-w-0 flex-1">
+                                        <p class="text-xs font-medium text-white truncate" x-text="asset.original_name"></p>
+                                        <p class="text-[11px] text-gray-400" x-text="(asset.width && asset.height ? (asset.width + '×' + asset.height + ' • ') : '') + Math.round(asset.size_bytes / 1024) + ' KB'"></p>
+                                        <div class="flex flex-wrap gap-1.5 mt-1.5">
+                                            <button type="button" @click="$dispatch('insert-asset-to-personal', asset)" class="bg-blue-700 hover:bg-blue-600 text-white text-[11px] px-2 py-0.5 rounded transition">Insert</button>
+                                            <button type="button" @click="$dispatch('open-image-editor', asset)" class="bg-gray-700 hover:bg-gray-600 text-gray-100 text-[11px] px-2 py-0.5 rounded transition">Crop / Edit</button>
+                                            <button type="button" @click="$dispatch('open-confirm', { action: 'delete-asset', targetId: asset.id, label: asset.original_name })" class="bg-red-800 hover:bg-red-700 text-red-100 text-[11px] px-2 py-0.5 rounded transition">Delete</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </template>
+                            <div x-show="personalAssets.length === 0" class="text-xs text-gray-500 text-center py-4 bg-gray-900/50 rounded border border-gray-700/70">No personal images uploaded yet.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Personal Editor + Default Read-only Domain Preview -->
+                <div class="lg:col-span-2 space-y-6">
+                    <div class="relative bg-gray-800 rounded-lg shadow border border-gray-700 flex flex-col overflow-hidden">
+                        <div x-show="!canEdit" {% if can_edit %}style="display: none;"{% endif %} class="absolute inset-0 z-10 bg-gray-900/80 backdrop-blur-sm flex flex-col items-center justify-center p-8 text-center rounded-lg">
+                            <svg class="w-12 h-12 text-gray-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
+                            <h3 class="text-xl font-bold text-white mb-2">Editing Disabled</h3>
+                            <p class="text-gray-300 max-w-md" x-text="lockReason">{{ lock_reason }}</p>
+                        </div>
+
+                        <div class="p-4 border-b border-gray-700 flex flex-wrap gap-2 justify-between items-center bg-gray-800">
+                            <div>
+                                <h2 class="text-lg font-semibold text-white">Custom Override Signature</h2>
+                                <p class="text-xs text-blue-300 font-mono" x-text="activeTargetEmail"></p>
+                            </div>
+                            <div class="flex gap-2">
+                                <button type="button" @click="$dispatch('open-confirm', { action: 'clear-user', targetEmail: activeTargetEmail })" :disabled="!canEdit" class="bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white px-4 py-1.5 rounded text-sm transition shadow">Clear Override</button>
+                                <button type="button" @click="saveActiveUserSignature()" :disabled="!canEdit" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white px-4 py-1.5 rounded text-sm transition shadow">Save Override</button>
                             </div>
                         </div>
-                        <div x-show="showHtml" style="display: none;" class="px-4 pb-4">
-                            <textarea id="raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea>
+
+                        <div class="relative bg-gray-900 p-4">
+                            <div id="user-quill-lock" class="hidden absolute inset-4 z-20 bg-gray-900/95 backdrop-blur flex flex-col items-center justify-center text-center rounded shadow-lg border border-gray-700">
+                                <svg class="w-10 h-10 text-yellow-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
+                                <h3 class="text-lg font-bold text-white">Advanced Layout Detected</h3>
+                                <p class="text-sm text-gray-300 mt-1 max-w-sm">This signature contains tables or advanced HTML. Visual editing is locked to prevent layout loss.</p>
+                                <p class="text-xs text-gray-400 mt-3">Use the Advanced HTML editor below to make changes.</p>
+                            </div>
+                            <div id="quill-editor" class="h-[300px]"></div>
+                        </div>
+
+                        <div x-data="{ showHtml: false }" class="bg-gray-800 border-t border-gray-700">
+                            <div class="flex flex-wrap gap-2 justify-between items-center px-4 py-3">
+                                <button type="button" @click="showHtml = !showHtml" class="text-sm font-medium text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
+                                    <svg class="w-4 h-4 transition-transform duration-200" :class="showHtml ? 'rotate-90' : ''" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"></path></svg>
+                                    Advanced: Edit Raw HTML
+                                </button>
+                                <div class="flex flex-wrap gap-2">
+                                    <button type="button" @click="$dispatch('open-image-picker', { target: 'personal', domainName: activeTargetDomain, canUploadPersonal: canUploadPersonalAssets })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                    <button type="button" @click="$dispatch('open-sanitizer', 'personal')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition flex items-center gap-1.5">
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>Import HTML
+                                    </button>
+                                    <button type="button" @click="$dispatch('open-preview', { mode: 'personal', html: document.getElementById('raw-html-editor').value, targetEmail: activeTargetEmail })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Preview Signature</button>
+                                </div>
+                            </div>
+                            <div x-show="showHtml" style="display: none;" class="px-4 pb-4">
+                                <textarea id="raw-html-editor" class="w-full h-48 bg-gray-950 text-green-400 font-mono text-sm p-3 rounded border border-gray-700 focus:outline-none focus:border-blue-500"></textarea>
+                            </div>
                         </div>
                     </div>
-                </div>
 
-                <!-- Read-Only Sandboxed Default Domain Template Preview -->
-                <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
-                    <div class="flex items-center justify-between mb-3">
-                        <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">Default Domain Template (Read-Only)</h2>
-                        {% if domain_includes_footer %}
-                        <span class="text-xs text-gray-400 italic">Includes domain-wide footer (managed by your administrator)</span>
-                        {% endif %}
+                    <!-- Read-Only Sandboxed Default Domain Template Preview -->
+                    <div class="bg-gray-800 rounded-lg p-5 shadow border border-gray-700">
+                        <div class="flex items-center justify-between mb-3">
+                            <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">Default Domain Template (Read-Only)</h2>
+                            <span x-show="defaultIncludesFooter" {% if not domain_includes_footer %}style="display: none;"{% endif %} class="text-xs text-gray-400 italic">Includes domain-wide footer (managed by your administrator)</span>
+                        </div>
+                        <iframe sandbox="" :srcdoc="defaultPreviewSrcdoc" class="w-full min-h-[160px] bg-white border border-gray-700 rounded" title="Default Domain Template Preview"></iframe>
                     </div>
-                    <iframe sandbox="" :srcdoc="defaultPreviewSrcdoc" class="w-full min-h-[160px] bg-white border border-gray-700 rounded" title="Default Domain Template Preview"></iframe>
                 </div>
             </div>
         </div>
 
         <!-- ADMIN TAB -->
-        {% if is_admin %}
+        {% if is_any_admin %}
         <div x-show="tab === 'admin'" style="display: none;" class="space-y-6">
             <!-- Admin Sub-navigation -->
             <div class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-800 pb-3">
                 <div class="flex flex-wrap gap-2">
-                    <button @click="adminSubTab = 'domains'; $dispatch('admin-load-domains')" :class="adminSubTab === 'domains' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Managed Domains</button>
-                    <button @click="adminSubTab = 'dry-run'" :class="adminSubTab === 'dry-run' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Test Lookup (Dry Run)</button>
-                    <button @click="adminSubTab = 'assets'; $dispatch('admin-load-assets')" :class="adminSubTab === 'assets' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Image Assets</button>
-                    <button @click="adminSubTab = 'audit'; $dispatch('admin-load-audit')" :class="adminSubTab === 'audit' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-4 py-2 rounded-lg text-sm font-medium transition">Audit Log</button>
+                    <button type="button" @click="switchAdminSubTab('domains')" :class="adminSubTab === 'domains' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Managed Domains</button>
+                    <button type="button" @click="switchAdminSubTab('dry-run')" :class="adminSubTab === 'dry-run' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Test Lookup (Dry Run)</button>
+                    <button type="button" @click="switchAdminSubTab('assets')" :class="adminSubTab === 'assets' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Image Assets</button>
+                    <template x-if="canViewAuditLog">
+                        <button type="button" @click="switchAdminSubTab('audit')" :class="adminSubTab === 'audit' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Audit Log</button>
+                    </template>
+                    {% if is_global_admin %}
+                    <button type="button" @click="switchAdminSubTab('access')" :class="adminSubTab === 'access' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Access Control</button>
+                    <button type="button" @click="switchAdminSubTab('branding')" :class="adminSubTab === 'branding' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Branding &amp; Settings</button>
+                    <button type="button" @click="switchAdminSubTab('backups')" :class="adminSubTab === 'backups' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Backups</button>
+                    <button type="button" @click="switchAdminSubTab('updates')" :class="adminSubTab === 'updates' ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'" class="px-3.5 py-2 rounded-lg text-sm font-medium transition">Updates</button>
+                    {% endif %}
                 </div>
-                <button @click="$dispatch('open-guide')" class="text-xs bg-gray-800 hover:bg-gray-700 text-blue-300 border border-gray-700 px-3 py-1.5 rounded-lg transition">? Editor &amp; Template Guide</button>
+                <button type="button" @click="$dispatch('open-guide')" class="text-xs bg-gray-800 hover:bg-gray-700 text-blue-300 border border-gray-700 px-3 py-1.5 rounded-lg transition">? Editor &amp; Template Guide</button>
             </div>
 
             <!-- Managed Domains Sub-panel -->
             <div x-show="adminSubTab === 'domains'" x-data="domainManager()" @admin-load-domains.window="fetchDomains()" @domain-updated.window="fetchDomains()">
                 <div class="flex justify-between items-center mb-4">
-                    <h1 class="text-2xl font-semibold">Managed Domains</h1>
-                    <button @click="$dispatch('open-add-domain')" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded shadow transition text-sm">+ Add Domain</button>
+                    <div>
+                        <h1 class="text-2xl font-semibold">Managed Domains</h1>
+                        {% if not is_global_admin %}
+                        <p class="text-xs text-gray-400 mt-1">Showing only domains delegated to your account by a Global Administrator.</p>
+                        {% endif %}
+                    </div>
+                    {% if is_global_admin %}
+                    <button type="button" @click="$dispatch('open-add-domain')" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded shadow transition text-sm">+ Add Domain</button>
+                    {% endif %}
                 </div>
                 <div class="bg-gray-800 rounded-lg shadow overflow-hidden border border-gray-700">
                     <table class="w-full text-left border-collapse">
@@ -212,12 +289,14 @@
                                         <span class="px-2 py-0.5 rounded border" :class="domain.footer_enabled ? 'bg-indigo-900/50 text-indigo-300 border-indigo-700' : 'bg-gray-900 text-gray-500 border-gray-700'" x-text="domain.footer_enabled ? 'Enabled' : 'Off'"></span>
                                     </td>
                                     <td class="px-6 py-4 text-right space-x-3">
-                                        <button @click="$dispatch('open-domain-settings', domain)" class="text-blue-400 hover:text-blue-300 text-sm font-medium">Settings &amp; Users</button>
-                                        <button @click="$dispatch('open-confirm', {domain: domain, action: 'delete'})" class="text-red-400 hover:text-red-300 text-sm font-medium">Delete</button>
+                                        <button type="button" @click="$dispatch('open-domain-settings', domain)" class="text-blue-400 hover:text-blue-300 text-sm font-medium">Settings &amp; Users</button>
+                                        {% if is_global_admin %}
+                                        <button type="button" @click="$dispatch('open-confirm', {domain: domain, action: 'delete'})" class="text-red-400 hover:text-red-300 text-sm font-medium">Delete</button>
+                                        {% endif %}
                                     </td>
                                 </tr>
                             </template>
-                            <tr x-show="domains.length === 0"><td colspan="4" class="px-6 py-8 text-center text-gray-500">No domains configured yet.</td></tr>
+                            <tr x-show="domains.length === 0"><td colspan="4" class="px-6 py-8 text-center text-gray-500">No accessible domains configured yet.</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -227,7 +306,7 @@
             <div x-show="adminSubTab === 'dry-run'" style="display: none;" x-data="dryRunPanel()" class="space-y-6">
                 <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
                     <h2 class="text-xl font-semibold text-white">Test Signature Lookup (Dry Run)</h2>
-                    <p class="text-sm text-gray-400">Simulate exact Rspamd signature compilation for any user without sending a test email.</p>
+                    <p class="text-sm text-gray-400">Simulate exact Rspamd signature compilation for an accessible domain user without sending a test email.</p>
                     <div class="flex flex-wrap gap-3 items-center">
                         <input type="email" x-model="email" @keydown.enter="run()" placeholder="user@yourdomain.com" class="flex-1 min-w-[260px] bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
                         <label class="flex items-center gap-2 text-sm text-gray-300 cursor-pointer">
@@ -238,7 +317,7 @@
                             <input type="checkbox" x-model="bypassCache" class="rounded bg-gray-900 border-gray-700">
                             <span>Bypass Authentik Cache</span>
                         </label>
-                        <button @click="run()" :disabled="loading" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-medium transition">
+                        <button type="button" @click="run()" :disabled="loading" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-medium transition">
                             <span x-text="loading ? 'Running...' : 'Run Lookup'"></span>
                         </button>
                     </div>
@@ -277,10 +356,10 @@
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <h3 class="text-sm font-semibold text-gray-400 uppercase tracking-wider">Compiled Output Preview</h3>
                                 <div class="flex flex-wrap gap-2 text-xs">
-                                    <button @click="viewMode = 'html'" :class="viewMode === 'html' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">HTML</button>
-                                    <button @click="viewMode = 'text'" :class="viewMode === 'text' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">Plain Text</button>
-                                    <button x-show="viewMode === 'html'" @click="darkBg = !darkBg" class="px-3 py-1 rounded bg-gray-900 text-gray-300 border border-gray-700" x-text="darkBg ? 'Light Bg' : 'Dark Bg'"></button>
-                                    <button x-show="viewMode === 'html'" @click="mobileWidth = !mobileWidth" class="px-3 py-1 rounded bg-gray-900 text-gray-300 border border-gray-700" x-text="mobileWidth ? 'Desktop Width' : 'Mobile (360px)'"></button>
+                                    <button type="button" @click="viewMode = 'html'" :class="viewMode === 'html' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">HTML</button>
+                                    <button type="button" @click="viewMode = 'text'" :class="viewMode === 'text' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-gray-300'" class="px-3 py-1 rounded border border-gray-700">Plain Text</button>
+                                    <button type="button" x-show="viewMode === 'html'" @click="darkBg = !darkBg" class="px-3 py-1 rounded bg-gray-900 text-gray-300 border border-gray-700" x-text="darkBg ? 'Light Bg' : 'Dark Bg'"></button>
+                                    <button type="button" x-show="viewMode === 'html'" @click="mobileWidth = !mobileWidth" class="px-3 py-1 rounded bg-gray-900 text-gray-300 border border-gray-700" x-text="mobileWidth ? 'Desktop Width' : 'Mobile (360px)'"></button>
                                 </div>
                             </div>
                             <div x-show="result.includes_footer" class="text-xs text-gray-400 italic" x-text="result.footer_only ? 'Note: Domain-wide footer shown standalone (no main signature set).' : 'Note: Footer below is a domain-wide setting.'"></div>
@@ -293,76 +372,902 @@
                 </template>
             </div>
 
-            <!-- Hosted Image Assets Sub-panel -->
-            <div x-show="adminSubTab === 'assets'" style="display: none;" x-data="assetsPanel()" @admin-load-assets.window="fetchAssets()" @assets-updated.window="fetchAssets()" class="space-y-6">
-                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                        <h2 class="text-xl font-semibold text-white">Hosted Image Assets</h2>
-                        <p class="text-sm text-gray-400">Upload PNG, JPEG, GIF, or WebP logos (max 2 MB) to host clean HTTPS URLs instead of base64 data URIs.</p>
+            <!-- Hosted Image Assets Sub-panel (Scoped & Global) -->
+            <div x-show="adminSubTab === 'assets'" style="display: none;" x-data="assetsPanel()" @admin-load-assets.window="initAndFetch()" @assets-updated.window="fetchAssets()" class="space-y-6">
+                <!-- Filter & Quota Header -->
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                            <h2 class="text-xl font-semibold text-white">Hosted Image Assets</h2>
+                            <p class="text-sm text-gray-400">Upload, crop, edit, and assign PNG, JPEG, GIF, or WebP assets with clean HTTPS URLs.</p>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-3">
+                            <select x-model="filterKey" @change="onFilterChange()" class="bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                                <option value="all">All Accessible Assets</option>
+                                {% if is_global_admin %}
+                                <option value="global">Global Assets Only</option>
+                                {% endif %}
+                                <template x-for="d in domains" :key="d.id">
+                                    <option :value="'domain:' + d.id" x-text="'Domain: ' + d.domain_name"></option>
+                                </template>
+                                {% if is_global_admin %}
+                                <option value="personal">User Personal Bins</option>
+                                {% endif %}
+                            </select>
+                            {% if is_global_admin %}
+                            <button type="button" @click="openOrphansModal()" class="bg-amber-900/50 hover:bg-amber-800/60 border border-amber-700/60 text-amber-200 px-3 py-2 rounded-lg text-sm transition">Find Orphans</button>
+                            {% endif %}
+                            <button type="button" @click="fetchAssets()" class="bg-gray-700 hover:bg-gray-600 text-gray-200 px-3 py-2 rounded-lg text-sm transition">Refresh</button>
+                        </div>
+                        {% if is_global_admin %}
+                        <!-- Orphan Asset Cleanup Modal -->
+                        <div x-show="showOrphansModal" style="display: none;" class="fixed inset-0 z-50 overflow-y-auto bg-black/75 flex items-center justify-center p-4">
+                            <div class="bg-gray-800 border border-gray-700 rounded-xl shadow-2xl max-w-2xl w-full p-6 space-y-4">
+                                <div class="flex items-center justify-between border-b border-gray-700 pb-3">
+                                    <div>
+                                        <h3 class="text-lg font-semibold text-white">Orphaned Image Assets</h3>
+                                        <p class="text-xs text-gray-400">Assets not currently referenced in any domain template, footer, or user override.</p>
+                                    </div>
+                                    <button type="button" @click="showOrphansModal = false" class="text-gray-400 hover:text-white text-sm">Close</button>
+                                </div>
+                                <div x-show="loadingOrphans" class="text-sm text-gray-300 py-6 text-center">Scanning templates and overrides...</div>
+                                <div x-show="!loadingOrphans && orphans.length === 0" class="text-sm text-emerald-300 bg-emerald-900/30 border border-emerald-700/50 rounded-lg p-4 text-center">
+                                    No unreferenced assets found.
+                                </div>
+                                <div x-show="!loadingOrphans && orphans.length > 0" class="space-y-3">
+                                    <div class="flex items-center justify-between text-xs text-gray-400">
+                                        <span x-text="orphans.length + ' unreferenced asset(s) (' + formatBytes(orphanReclaimableBytes) + ' reclaimable)'"></span>
+                                        <div class="space-x-3">
+                                            <button type="button" @click="toggleAllOrphans(true)" class="text-blue-400 hover:text-blue-300">Select All</button>
+                                            <button type="button" @click="toggleAllOrphans(false)" class="text-gray-400 hover:text-gray-200">Clear</button>
+                                        </div>
+                                    </div>
+                                    <div class="max-h-72 overflow-y-auto divide-y divide-gray-700 border border-gray-700 rounded-lg bg-gray-900/70">
+                                        <template x-for="orp in orphans" :key="orp.id">
+                                            <label class="flex items-center justify-between gap-3 px-4 py-2.5 text-sm hover:bg-gray-800/70 cursor-pointer">
+                                                <div class="flex items-center gap-3 min-w-0">
+                                                    <input type="checkbox" :value="orp.id" x-model="selectedOrphanIds" class="rounded border-gray-600 bg-gray-900 text-amber-500">
+                                                    <div class="min-w-0">
+                                                        <div class="text-white font-medium truncate" x-text="orp.original_name || orp.filename"></div>
+                                                        <div class="text-xs text-gray-400 font-mono truncate" x-text="(orp.scope || 'personal') + (orp.domain_name ? ' · ' + orp.domain_name : '') + (orp.owner_email ? ' · ' + orp.owner_email : '')"></div>
+                                                    </div>
+                                                </div>
+                                                <span class="text-xs text-gray-400 shrink-0" x-text="formatBytes((orp.size_bytes || 0) + (orp.original_size_bytes || 0))"></span>
+                                            </label>
+                                        </template>
+                                    </div>
+                                    <div class="flex justify-end gap-3 pt-2">
+                                        <button type="button" @click="showOrphansModal = false" class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-gray-200 rounded-lg text-sm">Cancel</button>
+                                        <button type="button" @click="cleanupSelectedOrphans()" :disabled="cleaningOrphans || selectedOrphanIds.length === 0" class="px-4 py-2 bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white rounded-lg text-sm font-medium">
+                                            <span x-text="cleaningOrphans ? 'Cleaning...' : ('Delete Selected (' + selectedOrphanIds.length + ')')"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        {% endif %}
                     </div>
-                    <div class="flex items-center gap-3">
+
+                    <!-- Quota info for Scoped Domain Admins -->
+                    <template x-if="!isGlobalAdmin && domainQuotaInfo">
+                        <div class="text-xs text-gray-300 bg-gray-900 border border-gray-700 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                            <span>Domain Storage Used (Domain Admin Uploads): <strong class="text-white" x-text="formatBytes(domainQuotaInfo.used_bytes) + ' / ' + formatBytes(quotaLimits.max_domain_total_bytes)"></strong></span>
+                            <span class="text-gray-400" x-text="'Max file size: ' + formatBytes(quotaLimits.max_file_bytes) + ' (Global Admin assets exempt)'"></span>
+                        </div>
+                    </template>
+                </div>
+
+                <!-- Upload New Asset Box -->
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <h3 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Upload New Asset</h3>
+                        <span class="text-xs text-gray-400">{% if is_global_admin %}Global Admin uploads are exempt from quotas.{% else %}Uploaded asset will belong to your selected domain.{% endif %}</span>
+                    </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 items-start">
+                        {% if is_global_admin %}
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Asset Scope</label>
+                            <select x-model="uploadScope" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white">
+                                <option value="global">Global (Shared / Multi-Domain)</option>
+                                <option value="domain">Single Domain Asset</option>
+                            </select>
+                        </div>
+                        {% endif %}
+
+                        <div x-show="uploadScope === 'domain'">
+                            <label class="block text-xs text-gray-400 mb-1">Target Domain</label>
+                            <select x-model="uploadDomainId" @change="refreshDomainQuota()" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white">
+                                <option value="">Select domain...</option>
+                                <template x-for="d in domains" :key="d.id">
+                                    <option :value="String(d.id)" x-text="d.domain_name"></option>
+                                </template>
+                            </select>
+                        </div>
+
+                        {% if is_global_admin %}
+                        <div x-show="uploadScope === 'global'" class="space-y-2">
+                            <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" x-model="uploadAllDomains" class="rounded bg-gray-900 border-gray-700">
+                                <span>Assign to ALL Domains</span>
+                            </label>
+                            <div x-show="!uploadAllDomains" class="bg-gray-900 border border-gray-700 rounded p-2.5 max-h-28 overflow-y-auto space-y-1">
+                                <template x-for="d in domains" :key="d.id">
+                                    <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                                        <input type="checkbox" :value="d.id" x-model="uploadAssignedDomainIds" class="rounded bg-gray-800 border-gray-600">
+                                        <span x-text="d.domain_name"></span>
+                                    </label>
+                                </template>
+                                <p x-show="domains.length === 0" class="text-xs text-gray-500">No domains created yet.</p>
+                            </div>
+                        </div>
+                        {% endif %}
+
+                        <div class="space-y-2">
+                            <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" x-model="uploadVisibleToUsers" class="rounded bg-gray-900 border-gray-700">
+                                <span>Visible in Users' Image Picker (Read-Only)</span>
+                            </label>
+                            {% if is_global_admin %}
+                            <label x-show="uploadScope === 'global'" class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" x-model="uploadDomainAdminCanEdit" class="rounded bg-gray-900 border-gray-700">
+                                <span>Allow Assigned Domain Admins to Crop/Edit</span>
+                            </label>
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    <div class="flex items-center gap-3 pt-2">
                         <input type="file" x-ref="assetFileInput" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" @change="upload($event)" class="hidden">
-                        <button @click="$refs.assetFileInput.click()" :disabled="uploading" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
-                            <span x-text="uploading ? 'Uploading...' : '+ Upload Image'"></span>
+                        <button type="button" @click="$refs.assetFileInput.click()" :disabled="uploading" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+                            <span x-text="uploading ? 'Uploading...' : '+ Select File &amp; Upload'"></span>
                         </button>
                     </div>
                 </div>
 
+                <!-- Assets Grid -->
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     <template x-for="asset in assets" :key="asset.id">
                         <div class="bg-gray-800 rounded-lg border border-gray-700 overflow-hidden flex flex-col">
-                            <div class="h-36 bg-white flex items-center justify-center p-4 border-b border-gray-700">
+                            <div class="h-36 bg-white flex items-center justify-center p-4 border-b border-gray-700 relative">
                                 <img :src="asset.url" :alt="asset.original_name" class="max-h-full max-w-full object-contain">
+                                <span x-show="asset.is_animated" class="absolute top-2 right-2 bg-purple-700 text-white text-[10px] font-bold px-2 py-0.5 rounded">GIF</span>
                             </div>
                             <div class="p-4 flex-1 flex flex-col justify-between gap-3">
-                                <div>
+                                <div class="space-y-1.5">
                                     <p class="text-sm font-medium text-white truncate" x-text="asset.original_name"></p>
-                                    <p class="text-xs text-gray-400" x-text="Math.round(asset.size_bytes / 1024) + ' KB • ' + asset.content_type"></p>
+                                    <p class="text-xs text-gray-400" x-text="(asset.width && asset.height ? (asset.width + '×' + asset.height + ' px • ') : '') + Math.round(asset.size_bytes / 1024) + ' KB • ' + asset.content_type"></p>
+                                    <div class="flex flex-wrap gap-1.5 pt-1">
+                                        <span class="text-[10px] font-semibold px-2 py-0.5 rounded border"
+                                            :class="asset.scope === 'global' ? 'bg-blue-900/50 text-blue-300 border-blue-700' : (asset.scope === 'domain' ? 'bg-indigo-900/50 text-indigo-300 border-indigo-700' : 'bg-amber-900/50 text-amber-300 border-amber-700')"
+                                            x-text="asset.scope === 'global' ? (asset.all_domains ? 'Global (All Domains)' : 'Global (' + asset.assigned_domains.length + ' domains)') : (asset.scope === 'domain' ? ('Domain: ' + (asset.domain_name || 'Unknown')) : ('Personal: ' + asset.owner_email))"></span>
+                                        <span x-show="asset.scope !== 'personal' && asset.visible_to_users" class="text-[10px] px-2 py-0.5 rounded bg-green-900/40 text-green-300 border border-green-800">User Picker</span>
+                                        <span x-show="asset.scope === 'global' && asset.domain_admin_can_edit" class="text-[10px] px-2 py-0.5 rounded bg-teal-900/40 text-teal-300 border border-teal-800">Domain Admin Editable</span>
+                                    </div>
                                 </div>
                                 <div class="flex flex-wrap gap-2">
-                                    <button @click="copyText(asset.public_url, 'Copied image URL!')" class="flex-1 bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2 rounded transition">Copy URL</button>
-                                    <button @click="copyText('<img src=&quot;' + asset.public_url + '&quot; alt=&quot;' + asset.original_name.replace(/&quot;/g, '') + '&quot;>', 'Copied <img> tag!')" class="flex-1 bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2 rounded transition">Copy &lt;img&gt;</button>
-                                    <button @click="$dispatch('open-confirm', { action: 'delete-asset', targetId: asset.id, label: asset.original_name })" class="bg-red-700 hover:bg-red-600 text-xs text-white py-1.5 px-2.5 rounded transition">Delete</button>
+                                    <button type="button" @click="copyText(asset.public_url, 'Copied image URL!')" class="flex-1 bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2 rounded transition">Copy URL</button>
+                                    <button type="button" @click="copyText('<img src=&quot;' + asset.public_url + '&quot; alt=&quot;' + asset.original_name.replace(/&quot;/g, '') + '&quot;>', 'Copied <img> tag!')" class="flex-1 bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2 rounded transition">Copy &lt;img&gt;</button>
+                                    <button type="button" x-show="asset.can_edit" @click="$dispatch('open-image-editor', asset)" class="bg-blue-700 hover:bg-blue-600 text-xs text-white py-1.5 px-2.5 rounded transition">Crop / Edit</button>
+                                    <button type="button" x-show="asset.can_manage_metadata" @click="$dispatch('open-asset-meta', { asset: asset, domains: domains })" class="bg-gray-700 hover:bg-gray-600 text-xs text-white py-1.5 px-2.5 rounded transition">Settings</button>
+                                    <button type="button" x-show="asset.can_delete" @click="$dispatch('open-confirm', { action: 'delete-asset', targetId: asset.id, label: asset.original_name })" class="bg-red-700 hover:bg-red-600 text-xs text-white py-1.5 px-2.5 rounded transition">Delete</button>
                                 </div>
                             </div>
                         </div>
                     </template>
-                    <div x-show="assets.length === 0" class="col-span-full bg-gray-800 rounded-lg p-8 text-center text-gray-500 border border-gray-700">No hosted images uploaded yet.</div>
+                    <div x-show="assets.length === 0" class="col-span-full bg-gray-800 rounded-lg p-8 text-center text-gray-500 border border-gray-700">No hosted images found for this filter.</div>
                 </div>
             </div>
 
             <!-- Audit Log Sub-panel -->
-            <div x-show="adminSubTab === 'audit'" style="display: none;" x-data="auditPanel()" @admin-load-audit.window="fetchLogs()" class="space-y-4">
-                <div class="flex justify-between items-center">
-                    <h2 class="text-xl font-semibold text-white">Audit Log</h2>
-                    <button @click="fetchLogs()" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 px-3 py-1.5 rounded text-sm transition">Refresh</button>
+            <template x-if="canViewAuditLog">
+                <div x-show="adminSubTab === 'audit'" style="display: none;" x-data="auditPanel()" @admin-load-audit.window="fetchLogs()" class="space-y-4">
+                    <div class="flex flex-wrap justify-between items-center gap-3">
+                        <div>
+                            <h2 class="text-xl font-semibold text-white">Audit Log</h2>
+                            {% if not is_global_admin %}
+                            <p class="text-xs text-gray-400">Filtered strictly to domains assigned to your account.</p>
+                            {% endif %}
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <a :href="exportUrl('csv')" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 px-3 py-1.5 rounded text-sm transition">Export CSV</a>
+                            <a :href="exportUrl('json')" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 px-3 py-1.5 rounded text-sm transition">Export JSON</a>
+                            <button type="button" @click="fetchLogs()" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-200 px-3 py-1.5 rounded text-sm transition">Refresh</button>
+                        </div>
+                    </div>
+                    <div class="bg-gray-800/80 border border-gray-700 rounded-lg p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end">
+                        <div class="lg:col-span-2">
+                            <label class="block text-[11px] font-semibold text-gray-400 uppercase mb-1">Search</label>
+                            <input type="text" x-model="filterQ" @keydown.enter="fetchLogs()" placeholder="Actor, action, target, details..." class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-semibold text-gray-400 uppercase mb-1">Action</label>
+                            <input type="text" x-model="filterAction" @keydown.enter="fetchLogs()" placeholder="e.g. template.save" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-semibold text-gray-400 uppercase mb-1">Actor</label>
+                            <input type="text" x-model="filterActor" @keydown.enter="fetchLogs()" placeholder="email@domain" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
+                        </div>
+                        <div>
+                            <label class="block text-[11px] font-semibold text-gray-400 uppercase mb-1">Domain</label>
+                            <input type="text" x-model="filterDomain" @keydown.enter="fetchLogs()" placeholder="example.com" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white focus:outline-none focus:border-blue-500">
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <select x-model="filterLimit" @change="fetchLogs()" class="bg-gray-900 border border-gray-700 rounded px-2 py-1.5 text-sm text-white">
+                                <option value="100">100</option>
+                                <option value="250">250</option>
+                                <option value="500">500</option>
+                            </select>
+                            <button type="button" @click="fetchLogs()" class="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded text-sm font-medium transition">Filter</button>
+                            <button type="button" @click="clearFilters()" class="bg-gray-700 hover:bg-gray-600 text-gray-200 px-2.5 py-1.5 rounded text-sm transition">Clear</button>
+                        </div>
+                    </div>
+                    <div class="bg-gray-800 rounded-lg border border-gray-700 overflow-x-auto">
+                        <table class="w-full text-left text-sm">
+                            <thead>
+                                <tr class="bg-gray-900 text-gray-400 uppercase text-xs border-b border-gray-700">
+                                    <th class="px-4 py-3">Timestamp (UTC)</th>
+                                    <th class="px-4 py-3">Actor</th>
+                                    <th class="px-4 py-3">Action</th>
+                                    <th class="px-4 py-3">Domain</th>
+                                    <th class="px-4 py-3">Target</th>
+                                    <th class="px-4 py-3">Details</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-700">
+                                <template x-for="entry in logs" :key="entry.id">
+                                    <tr class="hover:bg-gray-700/30">
+                                        <td class="px-4 py-3 text-xs text-gray-400 font-mono whitespace-nowrap" x-text="entry.timestamp"></td>
+                                        <td class="px-4 py-3 text-gray-200" x-text="entry.actor_email"></td>
+                                        <td class="px-4 py-3"><span class="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-blue-300 font-mono text-xs" x-text="entry.action"></span></td>
+                                        <td class="px-4 py-3 text-xs text-indigo-300 font-mono" x-text="entry.domain_name || '—'"></td>
+                                        <td class="px-4 py-3 text-gray-200 font-mono text-xs" x-text="entry.target"></td>
+                                        <td class="px-4 py-3 text-xs text-gray-400 font-mono" x-text="JSON.stringify(entry.details)"></td>
+                                    </tr>
+                                </template>
+                                <tr x-show="logs.length === 0"><td colspan="6" class="px-4 py-8 text-center text-gray-500">No audit entries recorded yet.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
                 </div>
+            </template>
+
+            {% if is_global_admin %}
+            <!-- Access Control Sub-panel (Global Admin Only) -->
+            <div x-show="adminSubTab === 'access'" style="display: none;" x-data="accessControlPanel()" @admin-load-access.window="loadAll()" @access-updated.window="loadAll()" class="space-y-6">
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 flex flex-wrap items-center justify-between gap-4">
+                    <div class="max-w-3xl">
+                        <h2 class="text-xl font-semibold text-white">Delegated Access Control</h2>
+                        <p class="text-sm text-gray-400 mt-1">Assign manually added Authentik SSO users (who must belong to the <code class="text-blue-300">signature-users</code> group) access to edit multiple individual email signatures or act as Domain Admins for specific domains. Global Admins never appear in this list.</p>
+                    </div>
+                    <button type="button" @click="openModal(null)" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-lg text-sm font-medium transition">+ Add Delegated User</button>
+                </div>
+
                 <div class="bg-gray-800 rounded-lg border border-gray-700 overflow-x-auto">
                     <table class="w-full text-left text-sm">
                         <thead>
                             <tr class="bg-gray-900 text-gray-400 uppercase text-xs border-b border-gray-700">
-                                <th class="px-4 py-3">Timestamp (UTC)</th>
-                                <th class="px-4 py-3">Actor</th>
-                                <th class="px-4 py-3">Action</th>
-                                <th class="px-4 py-3">Target</th>
-                                <th class="px-4 py-3">Details</th>
+                                <th class="px-5 py-3">SSO Account Email</th>
+                                <th class="px-5 py-3">Scoped Admin Domains</th>
+                                <th class="px-5 py-3">Individual Signatures</th>
+                                <th class="px-5 py-3">Notes</th>
+                                <th class="px-5 py-3 text-right">Actions</th>
                             </tr>
                         </thead>
                         <tbody class="divide-y divide-gray-700">
-                            <template x-for="entry in logs" :key="entry.id">
+                            <template x-for="entry in users" :key="entry.id">
                                 <tr class="hover:bg-gray-700/30">
-                                    <td class="px-4 py-3 text-xs text-gray-400 font-mono whitespace-nowrap" x-text="entry.timestamp"></td>
-                                    <td class="px-4 py-3 text-gray-200" x-text="entry.actor_email"></td>
-                                    <td class="px-4 py-3"><span class="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-blue-300 font-mono text-xs" x-text="entry.action"></span></td>
-                                    <td class="px-4 py-3 text-gray-200 font-mono text-xs" x-text="entry.target"></td>
-                                    <td class="px-4 py-3 text-xs text-gray-400 font-mono" x-text="JSON.stringify(entry.details)"></td>
+                                    <td class="px-5 py-3 font-medium text-white">
+                                        <div class="font-mono text-xs" x-text="entry.email"></div>
+                                        <div x-show="entry.authentik_status && entry.authentik_status.configured" class="mt-1 flex flex-wrap items-center gap-1.5">
+                                            <span x-show="entry.authentik_status && entry.authentik_status.disabled_by_admin_group" class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-red-900/60 text-red-200 border border-red-700/70">Admin Group (Disabled)</span>
+                                            <span x-show="entry.authentik_status && !entry.authentik_status.disabled_by_admin_group && entry.authentik_status.found && entry.authentik_status.in_user_group" class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-900/50 text-emerald-300 border border-emerald-700/60">Authentik OK</span>
+                                            <span x-show="entry.authentik_status && !entry.authentik_status.disabled_by_admin_group && (!entry.authentik_status.found || !entry.authentik_status.in_user_group)" class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-amber-900/60 text-amber-200 border border-amber-700/60" x-text="(entry.authentik_status && entry.authentik_status.warning) || 'Not in Authentik group'"></span>
+                                        </div>
+                                    </td>
+                                    <td class="px-5 py-3">
+                                        <div class="flex flex-wrap gap-1">
+                                            <template x-for="dom in entry.domains" :key="dom.id">
+                                                <span class="px-2 py-0.5 rounded bg-indigo-900/60 text-indigo-300 border border-indigo-700 text-xs font-mono" x-text="dom.domain_name"></span>
+                                            </template>
+                                            <span x-show="entry.domains.length === 0" class="text-xs text-gray-500">None</span>
+                                        </div>
+                                    </td>
+                                    <td class="px-5 py-3">
+                                        <div class="flex flex-wrap gap-1">
+                                            <template x-for="sig in entry.signature_emails" :key="sig">
+                                                <span class="px-2 py-0.5 rounded bg-blue-900/50 text-blue-300 border border-blue-700 text-xs font-mono" x-text="sig"></span>
+                                            </template>
+                                            <span x-show="entry.signature_emails.length === 0" class="text-xs text-gray-500">Own email only</span>
+                                        </div>
+                                    </td>
+                                    <td class="px-5 py-3 text-xs text-gray-400" x-text="entry.notes || '—'"></td>
+                                    <td class="px-5 py-3 text-right space-x-3 whitespace-nowrap">
+                                        <button type="button" @click="openModal(entry)" :disabled="entry.authentik_status && entry.authentik_status.disabled_by_admin_group" :class="(entry.authentik_status && entry.authentik_status.disabled_by_admin_group) ? 'text-gray-500 cursor-not-allowed text-xs font-medium' : 'text-blue-400 hover:text-blue-300 text-xs font-medium'" :title="(entry.authentik_status && entry.authentik_status.disabled_by_admin_group) ? 'Global Admin group members cannot have delegated entries edited' : 'Edit access'">Edit</button>
+                                        <button type="button" @click="$dispatch('open-confirm', { action: 'delete-access-user', targetId: entry.id, label: entry.email })" class="text-red-400 hover:text-red-300 text-xs font-medium">Remove</button>
+                                    </td>
                                 </tr>
                             </template>
-                            <tr x-show="logs.length === 0"><td colspan="5" class="px-4 py-8 text-center text-gray-500">No audit entries recorded yet.</td></tr>
+                            <tr x-show="users.length === 0"><td colspan="5" class="px-5 py-8 text-center text-gray-500">No delegated users configured yet.</td></tr>
                         </tbody>
                     </table>
                 </div>
+
+                <!-- Add/Edit Delegated User Modal -->
+                <div x-show="modalOpen" style="display: none;" @keydown.escape.window="modalOpen = false" class="fixed inset-0 z-[70] overflow-y-auto">
+                    <div class="flex items-center justify-center min-h-screen px-4 py-8">
+                        <div class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm" @click="modalOpen = false"></div>
+                        <div class="relative bg-gray-800 rounded-lg border border-gray-700 shadow-2xl w-full max-w-2xl overflow-hidden">
+                            <div class="px-6 py-4 bg-gray-900 border-b border-gray-700 flex justify-between items-center">
+                                <h3 class="text-lg font-bold text-white" x-text="editingId ? 'Edit Delegated Access' : 'Add Delegated User'"></h3>
+                                <button type="button" @click="modalOpen = false" class="text-gray-400 hover:text-white"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                            </div>
+                            <div class="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
+                                <div>
+                                    <label class="block text-xs font-semibold text-gray-400 uppercase mb-1">Authentik SSO Email Address</label>
+                                    <div class="flex gap-2">
+                                        <input type="email" x-model="formEmail" @blur="checkEmail(formEmail)" placeholder="manager@example.com" class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                                        <button type="button" @click="checkEmail(formEmail)" :disabled="checkingEmail || !formEmail.trim()" class="px-3 py-2 bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-gray-200 rounded-lg text-xs font-medium whitespace-nowrap">
+                                            <span x-text="checkingEmail ? 'Checking...' : 'Check Authentik'"></span>
+                                        </button>
+                                    </div>
+                                    <div x-show="emailCheck" class="mt-2 rounded-lg border px-3 py-2 text-xs" :class="(emailCheck && emailCheck.status_level === 'blocked') ? 'bg-red-950/60 border-red-700/70 text-red-200' : ((emailCheck && emailCheck.status_level === 'warning') ? 'bg-amber-950/60 border-amber-700/70 text-amber-200' : ((emailCheck && emailCheck.status_level === 'ok') ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-200' : 'bg-gray-900 border-gray-700 text-gray-300'))">
+                                        <span x-text="emailCheck ? emailCheck.message : ''"></span>
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <label class="block text-xs font-semibold text-gray-400 uppercase mb-2">Scoped Domain Admin Access</label>
+                                    <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        <template x-for="d in availableDomains" :key="d.id">
+                                            <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                                <input type="checkbox" :value="d.id" x-model="formDomainIds" class="rounded bg-gray-800 border-gray-600">
+                                                <span x-text="d.domain_name"></span>
+                                            </label>
+                                        </template>
+                                        <p x-show="availableDomains.length === 0" class="text-xs text-gray-500">No domains registered yet.</p>
+                                    </div>
+                                    <p class="text-xs text-gray-500 mt-1">Grants limited admin dashboard access strictly to these domains (templates, footers, overrides, dry-run, domain assets).</p>
+                                </div>
+
+                                <div>
+                                    <label class="block text-xs font-semibold text-gray-400 uppercase mb-2">Additional Individual Email Signatures</label>
+                                    <div class="flex gap-2 mb-2">
+                                        <input type="text" x-model="newSigInput" @keydown.enter.prevent="addSignatureEmails()" placeholder="sales@domain.com (or comma-separated)" class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                                        <button type="button" @click="addSignatureEmails()" class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-lg text-sm">Add</button>
+                                    </div>
+                                    <div class="flex flex-wrap gap-2 bg-gray-900 border border-gray-700 rounded-lg p-3 min-h-[48px]">
+                                        <template x-for="(sig, idx) in formSignatureEmails" :key="sig">
+                                            <span class="inline-flex items-center gap-1.5 bg-blue-900/60 text-blue-200 border border-blue-700 rounded-full px-3 py-1 text-xs font-mono">
+                                                <span x-text="sig"></span>
+                                                <button type="button" @click="removeSignatureEmail(idx)" class="text-blue-300 hover:text-white font-bold">×</button>
+                                            </span>
+                                        </template>
+                                        <span x-show="formSignatureEmails.length === 0" class="text-xs text-gray-500">No extra individual signatures added.</span>
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <label class="block text-xs font-semibold text-gray-400 uppercase mb-1">Admin Notes (Optional)</label>
+                                    <input type="text" x-model="formNotes" placeholder="e.g., Manages marketing aliases &amp; client domain" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                                </div>
+                            </div>
+                            <div class="px-6 py-4 bg-gray-900 border-t border-gray-700 flex justify-end gap-3">
+                                <button type="button" @click="modalOpen = false" class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-gray-200 rounded text-sm">Cancel</button>
+                                <button type="button" @click="save()" :disabled="saving || (emailCheck && emailCheck.status_level === 'blocked')" class="px-5 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded text-sm font-medium">
+                                    <span x-text="saving ? 'Saving...' : 'Save Permissions'"></span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             </div>
+
+            <!-- Branding & System Settings Sub-panel (Global Admin Only) -->
+            <div x-show="adminSubTab === 'branding'" style="display: none;" x-data="brandingSettingsPanel()" @admin-load-branding.window="loadAll()" class="space-y-6">
+                <div x-show="!brandingState.writable" class="bg-yellow-900/40 border border-yellow-700 text-yellow-200 rounded-lg p-4 text-sm">
+                    <strong>Read-Only Branding Directory:</strong> <span x-text="brandingState.branding_dir"></span> is mounted read-only. Update your Docker volume (remove <code class="text-yellow-100">:ro</code>) or directory ownership to modify branding settings from the UI.
+                </div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <!-- Branding Appearance Card -->
+                    <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-5">
+                        <h2 class="text-xl font-semibold text-white">Portal Branding</h2>
+
+                        <div class="space-y-3">
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Application Name</label>
+                                <input type="text" x-model="appNameInput" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Accent Color</label>
+                                <div class="flex items-center gap-3">
+                                    <input type="color" x-model="appColorInput" class="h-10 w-14 bg-gray-900 border border-gray-700 rounded cursor-pointer">
+                                    <input type="text" x-model="appColorInput" class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm font-mono text-white">
+                                </div>
+                            </div>
+                            <button type="button" @click="saveBrandingText()" :disabled="savingText || !brandingState.writable" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg text-sm font-medium transition">Save Name &amp; Color</button>
+                        </div>
+
+                        <div class="border-t border-gray-700 pt-4 space-y-4">
+                            <!-- Logo -->
+                            <div class="flex flex-wrap items-center justify-between gap-4 bg-gray-900 p-3 rounded-lg border border-gray-700">
+                                <div class="flex items-center gap-3">
+                                    <div class="w-20 h-12 bg-gray-800 rounded border border-gray-700 flex items-center justify-center p-1">
+                                        <img x-show="brandingState.has_logo" :src="brandingState.has_logo ? ('/branding/logo.png?v=' + (brandingState.logo_version || 0)) : ''" alt="Logo preview" class="max-h-full max-w-full object-contain">
+                                        <span x-show="!brandingState.has_logo" class="text-[11px] text-gray-500">No Logo</span>
+                                    </div>
+                                    <div>
+                                        <p class="text-sm font-medium text-white">Header Logo</p>
+                                        <p class="text-xs text-gray-400">PNG / JPEG / WebP (exempt from quotas)</p>
+                                    </div>
+                                </div>
+                                <div class="flex gap-2">
+                                    <input type="file" x-ref="logoInput" accept=".png,.jpg,.jpeg,.gif,.webp" @change="uploadLogo($event)" class="hidden">
+                                    <button type="button" @click="$refs.logoInput.click()" :disabled="!brandingState.writable" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-white px-3 py-1.5 rounded text-xs">Upload</button>
+                                    <button type="button" x-show="brandingState.has_logo" @click="resetLogo()" :disabled="!brandingState.writable" class="bg-red-700 hover:bg-red-600 disabled:opacity-40 text-white px-3 py-1.5 rounded text-xs">Remove</button>
+                                </div>
+                            </div>
+
+                            <!-- Favicon -->
+                            <div class="flex flex-wrap items-center justify-between gap-4 bg-gray-900 p-3 rounded-lg border border-gray-700">
+                                <div class="flex items-center gap-3">
+                                    <div class="w-12 h-12 bg-gray-800 rounded border border-gray-700 flex items-center justify-center p-1">
+                                        <img x-show="brandingState.has_favicon" :src="brandingState.has_favicon ? ('/branding/favicon.ico?v=' + (brandingState.favicon_version || 0)) : ''" alt="Favicon preview" class="max-h-full max-w-full object-contain">
+                                        <span x-show="!brandingState.has_favicon" class="text-[10px] text-gray-500">None</span>
+                                    </div>
+                                    <div>
+                                        <p class="text-sm font-medium text-white">Browser Favicon</p>
+                                        <p class="text-xs text-gray-400">.ICO or raster image (auto-converted to multi-size .ico)</p>
+                                    </div>
+                                </div>
+                                <div class="flex gap-2">
+                                    <input type="file" x-ref="faviconInput" accept=".ico,.png,.jpg,.jpeg,.webp" @change="uploadFavicon($event)" class="hidden">
+                                    <button type="button" @click="$refs.faviconInput.click()" :disabled="!brandingState.writable" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-white px-3 py-1.5 rounded text-xs">Upload</button>
+                                    <button type="button" x-show="brandingState.has_favicon" @click="resetFavicon()" :disabled="!brandingState.writable" class="bg-red-700 hover:bg-red-600 disabled:opacity-40 text-white px-3 py-1.5 rounded text-xs">Remove</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Global Security & Upload Quotas Card -->
+                    <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-5">
+                        <div>
+                            <h2 class="text-xl font-semibold text-white">Security &amp; Upload Quotas</h2>
+                            <p class="text-xs text-gray-400 mt-1">Global Admins and portal branding uploads are always exempt and do not count toward user or domain quotas.</p>
+                        </div>
+
+                        <label class="flex items-center cursor-pointer bg-gray-900 p-3.5 rounded-lg border border-gray-700">
+                            <div class="relative">
+                                <input type="checkbox" class="sr-only" x-model="sysSettings.domain_admin_audit_log_enabled">
+                                <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="sysSettings.domain_admin_audit_log_enabled ? 'bg-blue-500' : 'bg-gray-700'"></div>
+                                <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition transform" :class="sysSettings.domain_admin_audit_log_enabled ? 'translate-x-4' : ''"></div>
+                            </div>
+                            <div class="ml-3">
+                                <div class="text-sm font-medium text-gray-200">Allow Scoped Domain Admins to View Audit Logs</div>
+                                <div class="text-xs text-gray-400">When enabled, Domain Admins see audit events filtered strictly to their assigned domains.</div>
+                            </div>
+                        </label>
+
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Max Single Upload Size (MB)</label>
+                                <input type="number" step="0.25" min="0.1" max="10" x-model.number="quotaForm.maxFileMb" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Max Image Count per User (0 = Unlimited)</label>
+                                <input type="number" step="1" min="0" max="10000" x-model.number="quotaForm.maxUserCount" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Per-User Total Storage Limit (MB)</label>
+                                <input type="number" step="1" min="1" max="1024" x-model.number="quotaForm.maxUserTotalMb" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Per-Domain Admin Storage Limit (MB)</label>
+                                <input type="number" step="1" min="1" max="1024" x-model.number="quotaForm.maxDomainTotalMb" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white">
+                            </div>
+                        </div>
+
+                        <button type="button" @click="saveSystemSettings()" :disabled="savingSys" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-medium transition">Save Settings</button>
+                    </div>
+                </div>
+
+                <!-- Authentik API Token & Connection Test -->
+                <div class="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                            <h3 class="text-base font-semibold text-white">Authentik API Integration</h3>
+                            <p class="text-xs text-gray-400">Used to verify SSO group membership and flag Global Admins in Access Control.</p>
+                        </div>
+                        <span class="px-2.5 py-1 rounded text-xs font-medium" :class="sysSettings.authentik_token_source === 'env' ? 'bg-blue-900/60 text-blue-200 border border-blue-700/60' : (sysSettings.authentik_token_source === 'ui' ? 'bg-emerald-900/60 text-emerald-200 border border-emerald-700/60' : 'bg-gray-900 text-gray-400 border border-gray-700')" x-text="sysSettings.authentik_token_source === 'env' ? 'Configured via .env (read-only)' : (sysSettings.authentik_token_source === 'ui' ? 'Configured via UI (encrypted)' : 'Not Configured')"></span>
+                    </div>
+                    <div x-show="!sysSettings.authentik_url_configured" class="text-xs text-amber-200 bg-amber-950/50 border border-amber-700/60 rounded-lg px-3 py-2">
+                        <code>AUTHENTIK_URL</code> is not set in the environment yet. Set it before testing live API lookups.
+                    </div>
+                    <div x-show="sysSettings.authentik_token_source === 'env'" class="text-xs text-blue-200 bg-blue-950/40 border border-blue-800/60 rounded-lg px-3 py-2">
+                        The Authentik API token is currently provided by <code>AUTHENTIK_API_TOKEN</code> in the environment, which takes precedence over UI settings.
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+                        <div class="md:col-span-2">
+                            <label class="block text-xs font-semibold text-gray-400 uppercase mb-1">Authentik API Token</label>
+                            <input type="password" x-model="authentikTokenInput" :disabled="sysSettings.authentik_token_source === 'env'" placeholder="Paste Authentik API bearer token (stored encrypted at rest)" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white disabled:opacity-50 focus:outline-none focus:border-blue-500">
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" @click="saveAuthentikToken(authentikTokenInput)" :disabled="savingToken || sysSettings.authentik_token_source === 'env' || !authentikTokenInput.trim()" class="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white rounded-lg text-xs font-medium transition">Save Token</button>
+                            <button type="button" x-show="sysSettings.authentik_token_source === 'ui'" @click="saveAuthentikToken('')" :disabled="savingToken" class="px-3 py-2 bg-red-800 hover:bg-red-700 disabled:opacity-40 text-white rounded-lg text-xs font-medium transition">Clear</button>
+                            <button type="button" @click="testAuthentikConnection()" :disabled="testingAuthentik" class="px-3.5 py-2 bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-gray-100 rounded-lg text-xs font-medium transition">
+                                <span x-text="testingAuthentik ? 'Testing...' : 'Test Connection'"></span>
+                            </button>
+                        </div>
+                    </div>
+                    <div x-show="authentikTestResult" class="text-xs rounded-lg border px-3 py-2" :class="(authentikTestResult && authentikTestResult.ok) ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-200' : 'bg-red-950/50 border-red-700/60 text-red-200'" x-text="authentikTestResult ? authentikTestResult.detail : ''"></div>
+                </div>
+            </div>
+
+            <!-- Backups & Recovery Sub-panel (Global Admin Only) -->
+            <div x-show="adminSubTab === 'backups'" style="display: none;" x-data="backupsPanel()" @admin-load-backups.window="fetchOverview()" class="space-y-6">
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <!-- Quick Backup & Encrypted Export -->
+                    <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
+                        <h2 class="text-xl font-semibold text-white">Backup Creation &amp; Export</h2>
+                        <p class="text-xs text-gray-400">Stored server backups include your SQLite database (WAL-safe hot snapshot), all hosted assets &amp; originals, domain settings, access control, and branding files. Plaintext server backups exclude <code class="text-blue-300">.env</code> secrets for safety.</p>
+                        <div class="flex flex-wrap gap-3">
+                            <button type="button" @click="createBackup()" :disabled="creating" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+                                <span x-text="creating ? 'Creating Snapshot...' : '+ Create Server Backup'"></span>
+                            </button>
+                            <button type="button" @click="openEncryptedExportModal()" class="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg text-sm font-medium transition">Download Encrypted Full Export (.oswbak.enc)</button>
+                        </div>
+                    </div>
+
+                    <!-- Automatic Schedule & Retention -->
+                    <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
+                        <div class="flex items-center justify-between">
+                            <h2 class="text-xl font-semibold text-white">Automated Schedule</h2>
+                            <span class="text-xs text-gray-400" x-text="'Last run: ' + (schedule.last_run_at || 'Never')"></span>
+                        </div>
+                        <label class="flex items-center cursor-pointer">
+                            <div class="relative">
+                                <input type="checkbox" class="sr-only" x-model="schedule.enabled">
+                                <div class="block w-10 h-6 rounded-full transition-colors duration-200" :class="schedule.enabled ? 'bg-green-500' : 'bg-gray-700'"></div>
+                                <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition transform" :class="schedule.enabled ? 'translate-x-4' : ''"></div>
+                            </div>
+                            <span class="ml-3 text-sm font-medium text-gray-200">Enable Automatic Scheduled Backups</span>
+                        </label>
+                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Frequency</label>
+                                <select x-model="schedule.frequency" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white">
+                                    <option value="daily">Daily</option>
+                                    <option value="weekly">Weekly</option>
+                                    <option value="interval_hours">Every N Hours</option>
+                                </select>
+                            </div>
+                            <div x-show="schedule.frequency !== 'interval_hours'">
+                                <label class="block text-xs text-gray-400 mb-1">UTC Hour (0-23)</label>
+                                <input type="number" min="0" max="23" x-model.number="schedule.hour_utc" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white">
+                            </div>
+                            <div x-show="schedule.frequency === 'weekly'">
+                                <label class="block text-xs text-gray-400 mb-1">Day of Week</label>
+                                <select x-model.number="schedule.weekday" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white">
+                                    <option value="0">Monday</option>
+                                    <option value="1">Tuesday</option>
+                                    <option value="2">Wednesday</option>
+                                    <option value="3">Thursday</option>
+                                    <option value="4">Friday</option>
+                                    <option value="5">Saturday</option>
+                                    <option value="6">Sunday</option>
+                                </select>
+                            </div>
+                            <div x-show="schedule.frequency === 'interval_hours'">
+                                <label class="block text-xs text-gray-400 mb-1">Interval (Hours)</label>
+                                <input type="number" min="1" max="720" x-model.number="schedule.interval_hours" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Keep Last (Auto)</label>
+                                <input type="number" min="1" max="365" x-model.number="schedule.retention_count" class="w-full bg-gray-900 border border-gray-700 rounded px-2.5 py-1.5 text-sm text-white">
+                            </div>
+                        </div>
+                        <button type="button" @click="saveSchedule()" :disabled="savingSchedule" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-1.5 rounded-lg text-sm font-medium transition">Save Schedule</button>
+                    </div>
+                </div>
+
+                <!-- Upload & Restore From File -->
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-4">
+                    <h3 class="text-lg font-semibold text-white">Restore From Uploaded Archive</h3>
+                    <div x-show="!brandingWritable" class="text-xs text-yellow-300 bg-yellow-900/30 border border-yellow-700 rounded p-2.5">
+                        Note: Branding directory is read-only; database and hosted assets will still restore cleanly, while branding files will be skipped unless mounted R/W.
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Backup File (.tar.gz or .oswbak.enc)</label>
+                            <input type="file" x-ref="restoreFileInput" accept=".gz,.tar.gz,.enc,.oswbak.enc" @change="onRestoreFileSelected($event)" class="block w-full text-xs text-gray-300 bg-gray-900 border border-gray-700 rounded-lg p-2">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Decryption Passphrase (if .oswbak.enc)</label>
+                            <input type="password" x-model="uploadPassphrase" placeholder="Passphrase for encrypted archive" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white">
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-6 text-sm text-gray-200">
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" x-model="restoreBranding" class="rounded bg-gray-900 border-gray-700">
+                            <span>Restore Branding Assets</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" x-model="restoreEnv" class="rounded bg-gray-900 border-gray-700">
+                            <span>Restore <code class="text-blue-300">.env</code> Secrets (if inside encrypted archive)</span>
+                        </label>
+                        <div class="flex items-center gap-2 ml-auto">
+                            <button type="button" @click="inspectUploaded()" :disabled="!selectedRestoreFile || inspecting || restoring" class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+                                <span x-text="inspecting ? 'Inspecting...' : 'Inspect Archive'"></span>
+                            </button>
+                            <button type="button" @click="requestRestoreUploaded()" :disabled="!selectedRestoreFile || restoring" class="bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+                                <span x-text="restoring ? 'Restoring...' : 'Upload &amp; Restore'"></span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Pre-Restore Backup Archive Inspector -->
+                <div x-show="inspectedBackup" style="display: none;" class="bg-gray-800 border border-indigo-700/60 rounded-xl p-5 space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div>
+                            <h3 class="text-sm font-semibold text-indigo-200">Archive Inspection Report</h3>
+                            <p class="text-xs text-gray-400" x-text="inspectedLabel"></p>
+                        </div>
+                        <button type="button" @click="inspectedBackup = null" class="text-xs text-gray-400 hover:text-white">Dismiss</button>
+                    </div>
+                    <div x-show="inspectedBackup && !inspectedBackup.compatible" class="text-xs bg-amber-950/60 border border-amber-700/70 text-amber-200 rounded-lg px-3 py-2">
+                        Warning: Archive schema version (<span x-text="inspectedBackup ? inspectedBackup.schema_version : ''"></span>) may differ from this server version.
+                    </div>
+                    <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3 text-xs">
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-2.5">
+                            <div class="text-gray-400">App Version</div>
+                            <div class="text-white font-semibold mt-0.5" x-text="inspectedBackup ? (inspectedBackup.app_version || 'unknown') : ''"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-2.5">
+                            <div class="text-gray-400">Created</div>
+                            <div class="text-white font-semibold mt-0.5 truncate" x-text="inspectedBackup ? (inspectedBackup.created_at || 'unknown') : ''"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-2.5">
+                            <div class="text-gray-400">Encryption / .env</div>
+                            <div class="text-white font-semibold mt-0.5" x-text="inspectedBackup ? ((inspectedBackup.encrypted ? 'Encrypted' : 'Plaintext') + (inspectedBackup.has_env ? ' + .env' : '')) : ''"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-2.5">
+                            <div class="text-gray-400">Database Records</div>
+                            <div class="text-white font-semibold mt-0.5" x-text="inspectedBackup ? (inspectedBackup.domain_count + ' dom / ' + inspectedBackup.override_count + ' ovr / ' + inspectedBackup.asset_count + ' ast') : ''"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-2.5">
+                            <div class="text-gray-400">Delegated / Branding</div>
+                            <div class="text-white font-semibold mt-0.5" x-text="inspectedBackup ? (inspectedBackup.delegated_user_count + ' usr / ' + (inspectedBackup.branding_files || []).length + ' brand') : ''"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Stored Server Backups Table -->
+                <div class="bg-gray-800 rounded-lg border border-gray-700 overflow-x-auto">
+                    <div class="px-5 py-3 border-b border-gray-700 flex justify-between items-center">
+                        <h3 class="text-sm font-semibold text-gray-300 uppercase tracking-wider">Stored Server Backups</h3>
+                        <button type="button" @click="fetchOverview()" class="text-xs bg-gray-900 border border-gray-700 text-gray-300 px-3 py-1 rounded hover:bg-gray-700">Refresh</button>
+                    </div>
+                    <table class="w-full text-left text-sm">
+                        <thead>
+                            <tr class="bg-gray-900 text-gray-400 uppercase text-xs border-b border-gray-700">
+                                <th class="px-4 py-3">Filename</th>
+                                <th class="px-4 py-3">Type</th>
+                                <th class="px-4 py-3">Created (UTC)</th>
+                                <th class="px-4 py-3">Version</th>
+                                <th class="px-4 py-3">Size</th>
+                                <th class="px-4 py-3 text-right">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-700">
+                            <template x-for="bak in backups" :key="bak.filename">
+                                <tr class="hover:bg-gray-700/30">
+                                    <td class="px-4 py-3 font-mono text-xs text-white" x-text="bak.filename"></td>
+                                    <td class="px-4 py-3"><span class="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-xs text-blue-300" x-text="bak.trigger"></span></td>
+                                    <td class="px-4 py-3 text-xs text-gray-300 font-mono" x-text="bak.created_at"></td>
+                                    <td class="px-4 py-3 text-xs text-gray-400" x-text="'v' + bak.app_version + ' (schema v' + bak.schema_version + ')'"></td>
+                                    <td class="px-4 py-3 text-xs text-gray-300" x-text="formatBytes(bak.size_bytes)"></td>
+                                    <td class="px-4 py-3 text-right space-x-3 whitespace-nowrap">
+                                        <a :href="'/api/admin/backups/' + encodeURIComponent(bak.filename) + '/download'" class="text-blue-400 hover:text-blue-300 text-xs font-medium">Download</a>
+                                        <button type="button" @click="inspectStored(bak.filename)" class="text-indigo-400 hover:text-indigo-300 text-xs font-medium">Inspect</button>
+                                        <button type="button" @click="requestRestoreStored(bak.filename)" class="text-amber-400 hover:text-amber-300 text-xs font-medium">Restore</button>
+                                        <button type="button" @click="$dispatch('open-confirm', { action: 'delete-backup', targetId: bak.filename, label: bak.filename })" class="text-red-400 hover:text-red-300 text-xs font-medium">Delete</button>
+                                    </td>
+                                </tr>
+                            </template>
+                            <tr x-show="backups.length === 0"><td colspan="6" class="px-4 py-8 text-center text-gray-500">No backups stored on server yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <!-- Encrypted Export Modal -->
+                <div x-show="encModalOpen" style="display: none;" @keydown.escape.window="encModalOpen = false" class="fixed inset-0 z-[80] overflow-y-auto">
+                    <div class="flex items-center justify-center min-h-screen px-4">
+                        <div class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm" @click="encModalOpen = false"></div>
+                        <div class="relative bg-gray-800 rounded-lg border border-gray-700 shadow-2xl w-full max-w-md overflow-hidden">
+                            <div class="px-6 py-4 bg-gray-900 border-b border-gray-700">
+                                <h3 class="text-lg font-bold text-white">Download Encrypted Backup</h3>
+                                <p class="text-xs text-gray-400 mt-1">AES-256-GCM encrypted export. Store your passphrase safely — it cannot be recovered.</p>
+                            </div>
+                            <div class="p-6 space-y-4">
+                                <div>
+                                    <label class="block text-xs text-gray-400 mb-1">Passphrase (min 12 characters)</label>
+                                    <input type="password" x-model="encPass1" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white">
+                                </div>
+                                <div>
+                                    <label class="block text-xs text-gray-400 mb-1">Confirm Passphrase</label>
+                                    <input type="password" x-model="encPass2" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white">
+                                </div>
+                                <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                    <input type="checkbox" x-model="encIncludeEnv" class="rounded bg-gray-900 border-gray-700">
+                                    <span>Include <code class="text-blue-300">.env</code> secrets &amp; API tokens</span>
+                                </label>
+                            </div>
+                            <div class="px-6 py-4 bg-gray-900 border-t border-gray-700 flex justify-end gap-3">
+                                <button type="button" @click="encModalOpen = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded text-sm">Cancel</button>
+                                <button type="button" @click="downloadEncryptedExport()" :disabled="exportingEnc" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-medium">
+                                    <span x-text="exportingEnc ? 'Encrypting...' : 'Download .oswbak.enc'"></span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Restore Confirmation Modal (Type RESTORE) -->
+                <div x-show="restoreConfirmOpen" style="display: none;" @keydown.escape.window="restoreConfirmOpen = false" class="fixed inset-0 z-[85] overflow-y-auto">
+                    <div class="flex items-center justify-center min-h-screen px-4">
+                        <div class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm" @click="restoreConfirmOpen = false"></div>
+                        <div class="relative bg-gray-800 rounded-lg border border-amber-700 shadow-2xl w-full max-w-md overflow-hidden">
+                            <div class="px-6 py-4 bg-gray-900 border-b border-gray-700">
+                                <h3 class="text-lg font-bold text-amber-400">Confirm Backup Restore</h3>
+                            </div>
+                            <div class="p-6 space-y-3 text-sm text-gray-300">
+                                <p>You are about to overwrite live data with <strong class="text-white font-mono" x-text="restoreTargetLabel"></strong>. OpenSigWeave will take an automatic safety snapshot first.</p>
+                                <label class="block text-xs text-gray-400">Type <code class="text-amber-300">RESTORE</code> to continue:</label>
+                                <input type="text" x-model="restoreConfirmWord" placeholder="RESTORE" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm font-mono text-white">
+                            </div>
+                            <div class="px-6 py-4 bg-gray-900 border-t border-gray-700 flex justify-end gap-3">
+                                <button type="button" @click="restoreConfirmOpen = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded text-sm">Cancel</button>
+                                <button type="button" @click="executeConfirmedRestore()" :disabled="restoreConfirmWord !== 'RESTORE' || restoring" class="px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-white rounded text-sm font-medium">Confirm Restore</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Post-Restore Manual .env Notice Modal -->
+                <div x-show="envManualOpen" style="display: none;" class="fixed inset-0 z-[90] overflow-y-auto">
+                    <div class="flex items-center justify-center min-h-screen px-4">
+                        <div class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm"></div>
+                        <div class="relative bg-gray-800 rounded-lg border border-gray-700 shadow-2xl w-full max-w-2xl overflow-hidden">
+                            <div class="px-6 py-4 bg-gray-900 border-b border-gray-700 flex justify-between items-center">
+                                <h3 class="text-lg font-bold text-white">Decrypted .env Ready (Manual Placement Required)</h3>
+                                <button type="button" @click="closeEnvManualModal()" class="text-gray-400 hover:text-white">×</button>
+                            </div>
+                            <div class="p-6 space-y-3 text-sm text-gray-300">
+                                <p>The target <code class="text-blue-300">.env</code> file cannot be written directly from the running container/service. Copy or download the restored <code class="text-blue-300">.env</code> contents below, update your host <code class="text-blue-300">.env</code>, and restart OpenSigWeave:</p>
+                                <textarea readonly x-model="envManualText" class="w-full h-48 bg-gray-950 border border-gray-700 rounded p-3 font-mono text-xs text-green-400"></textarea>
+                            </div>
+                            <div class="px-6 py-4 bg-gray-900 border-t border-gray-700 flex justify-end gap-3">
+                                <button type="button" @click="copyManualEnv()" class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white rounded text-sm">Copy .env</button>
+                                <button type="button" @click="closeEnvManualModal()" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm">Done</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Self-Updates Sub-panel (Global Admin Only) -->
+            <div x-show="adminSubTab === 'updates'" style="display: none;" x-data="updatesPanel()" @admin-load-updates.window="fetchStatus(false)" class="space-y-6">
+                <div class="bg-gray-800 rounded-lg p-6 border border-gray-700 space-y-5">
+                    <div class="flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                            <div class="flex items-center gap-3">
+                                <h2 class="text-xl font-semibold text-white">Self-Updates &amp; Release Channel</h2>
+                                <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full border" :class="status.deploy_mode === 'docker' ? 'bg-cyan-900/50 text-cyan-300 border-cyan-700' : 'bg-purple-900/50 text-purple-300 border-purple-700'" x-text="status.deploy_mode === 'docker' ? 'Docker Container' : 'Bare-Metal / Systemd'"></span>
+                            </div>
+                            <p class="text-sm text-gray-400 mt-1">
+                                Current: <strong class="text-white" x-text="status.current_version || 'v{{ bootstrap_data.appVersion }}'"></strong>
+                                <span x-show="status.running_commit" class="font-mono text-xs text-gray-400" x-text="' (' + (status.running_commit || '').slice(0, 7) + ')'"></span>
+                            </p>
+                        </div>
+                        <button type="button" @click="fetchStatus(true)" :disabled="checking" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition">
+                            <span x-text="checking ? 'Checking GitHub...' : 'Check for Updates'"></span>
+                        </button>
+                    </div>
+
+                    <!-- Channel Picker -->
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-center bg-gray-900 p-4 rounded-lg border border-gray-700">
+                        <div>
+                            <label class="block text-xs text-gray-400 uppercase font-semibold mb-1">Update Channel</label>
+                            <select x-model="selectedChannel" @change="saveChannel()" :disabled="status.deploy_mode === 'docker'" class="w-full bg-gray-800 border border-gray-700 disabled:opacity-60 rounded-lg px-3 py-2 text-sm text-white">
+                                <option value="stable">Stable Releases (GitHub Releases / Docker Hub)</option>
+                                <option value="alpha" :disabled="status.deploy_mode === 'docker'">Alpha (Latest main branch commit — Bare-Metal only)</option>
+                            </select>
+                        </div>
+                        <div class="text-xs text-gray-400">
+                            <template x-if="status.deploy_mode === 'docker'">
+                                <span>Docker containers remain locked to noted <strong>Stable</strong> releases for safe immutable upgrades.</span>
+                            </template>
+                            <template x-if="status.deploy_mode !== 'docker'">
+                                <span><strong>Stable</strong> tracks tagged GitHub releases; <strong>Alpha</strong> tracks the latest commit on <code class="text-blue-300">main</code>.</span>
+                            </template>
+                        </div>
+                    </div>
+
+                    <!-- GitHub Error Banner -->
+                    <div x-show="status.error" class="bg-red-900/30 border border-red-800 text-red-200 rounded-lg p-3 text-sm" x-text="status.error"></div>
+
+                    <!-- Update Available / Up to Date Banner -->
+                    <div class="rounded-lg p-5 border space-y-4" :class="status.update_available ? 'bg-blue-950/40 border-blue-700' : 'bg-gray-900 border-gray-700'">
+                        <div class="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                                <p class="text-base font-semibold" :class="status.update_available ? 'text-blue-300' : 'text-green-400'" x-text="status.update_available ? ('Update Available: ' + status.latest_label) : ('Up to Date (' + (status.latest_label || status.current_version) + ')')"></p>
+                                <p class="text-xs text-gray-400" x-show="status.published_at" x-text="'Published: ' + status.published_at"></p>
+                            </div>
+                            <a x-show="status.release_url" :href="status.release_url" target="_blank" rel="noopener noreferrer" class="text-xs text-blue-400 hover:text-blue-300 underline">View on GitHub ↗</a>
+                        </div>
+
+                        <!-- Rspamd Lua Script Alert -->
+                        <div x-show="status.lua_changed" class="bg-amber-900/40 border border-amber-600 text-amber-200 rounded-lg p-4 text-sm space-y-1">
+                            <p class="font-bold">Rspamd Lua Plugin Changed (`rspamd/opensigweave.lua`)</p>
+                            <template x-if="status.deploy_mode !== 'docker' && status.capabilities && status.capabilities.auto_lua_enabled">
+                                <p class="text-xs"><strong>Auto-Lua Sync Enabled:</strong> The bare-metal updater is configured to back up and update Mailcow's <code class="text-amber-100">opensigweave.lua</code> automatically and restart <code class="text-amber-100">rspamd-mailcow</code>.</p>
+                            </template>
+                            <template x-if="status.deploy_mode === 'docker' || !(status.capabilities && status.capabilities.auto_lua_enabled)">
+                                <p class="text-xs">Remember to copy the updated <code class="text-amber-100">rspamd/opensigweave.lua</code> into Mailcow's Rspamd plugins directory and restart <code class="text-amber-100">rspamd-mailcow</code> after upgrading.</p>
+                            </template>
+                        </div>
+
+                        <pre x-show="status.release_notes" class="bg-gray-950 border border-gray-700 rounded p-3 text-xs text-gray-300 font-mono whitespace-pre-wrap max-h-48 overflow-y-auto" x-text="status.release_notes"></pre>
+
+                        <!-- Bare-metal action area -->
+                        <template x-if="status.deploy_mode !== 'docker'">
+                            <div class="pt-2 space-y-3">
+                                <div x-show="status.capabilities && status.capabilities.updater_installed" class="flex flex-wrap items-center justify-between gap-3">
+                                    <p class="text-xs text-gray-400">An automatic <code class="text-blue-300">pre-update</code> backup will be created before applying, with automatic rollback if <code class="text-blue-300">/healthz</code> fails.</p>
+                                    <button type="button" x-show="status.update_available" @click="applyUpdate()" :disabled="applying || pollingRestart" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-5 py-2 rounded-lg text-sm font-medium transition">
+                                        <span x-text="applying ? 'Queuing Update...' : (pollingRestart ? 'Restarting...' : ('Update to ' + status.latest_label))"></span>
+                                    </button>
+                                </div>
+                                <div x-show="pollingRestart || updateCompleted" class="rounded-lg border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3" :class="updateCompleted ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-200' : 'bg-blue-950/50 border-blue-700/60 text-blue-200'">
+                                    <span x-text="updatePollMessage"></span>
+                                    <button type="button" x-show="updateCompleted" @click="reloadPage()" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium">Reload Portal</button>
+                                </div>
+                                <div x-show="!(status.capabilities && status.capabilities.updater_installed)" class="bg-gray-950 border border-gray-700 rounded-lg p-4 text-xs text-gray-300 space-y-2">
+                                    <p class="font-semibold text-yellow-300">Systemd Updater Watcher Not Installed Yet</p>
+                                    <p>To enable secure one-click UI updates without giving the web app root privileges, run once on the host as root:</p>
+                                    <pre class="bg-gray-900 p-2 rounded border border-gray-800 text-green-400">sudo bash scripts/install-updater.sh</pre>
+                                </div>
+                            </div>
+                        </template>
+
+                        <!-- Docker action area -->
+                        <template x-if="status.deploy_mode === 'docker'">
+                            <div class="bg-gray-950 border border-gray-700 rounded-lg p-4 text-xs text-gray-300 space-y-3">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                    <span class="font-semibold text-cyan-300">Docker Upgrade Instructions (Container Self-Apply Locked)</span>
+                                    <button type="button" @click="copyCommand()" class="bg-gray-800 hover:bg-gray-700 text-white px-2.5 py-1 rounded border border-gray-700">Copy Command</button>
+                                </div>
+                                <pre class="bg-gray-900 p-2.5 rounded border border-gray-800 text-green-400 overflow-x-auto">docker compose pull &amp;&amp; docker compose up -d</pre>
+                                <p class="text-gray-400">If your <code class="text-blue-300">docker-compose.yml</code> pins a specific version tag instead of <code class="text-blue-300">:latest</code> (for example <code class="text-blue-300">tylerhats/opensigweave:v3.1.0</code>), update the tag to <code class="text-blue-300" x-text="status.latest_ref || 'the new version'"></code> in <code class="text-blue-300">docker-compose.yml</code> before pulling.</p>
+                                <template x-if="status.webhook_configured && status.update_available">
+                                    <div class="pt-1 flex justify-end">
+                                        <button type="button" @click="applyUpdate()" :disabled="applying" class="bg-cyan-700 hover:bg-cyan-600 text-white px-4 py-1.5 rounded text-xs font-medium">Trigger Configured Update Webhook</button>
+                                    </div>
+                                </template>
+                            </div>
+                        </template>
+                    </div>
+
+                    <!-- Last Execution Result -->
+                    <div x-show="status.execution && status.execution.state && status.execution.state !== 'idle'" class="bg-gray-900 border border-gray-700 rounded-lg p-4 text-xs space-y-1">
+                        <p class="font-semibold text-gray-200">Last Updater Run: <span class="font-mono text-blue-300" x-text="status.execution.state"></span></p>
+                        <p class="text-gray-400" x-text="status.execution.message || ''"></p>
+                    </div>
+                </div>
+            </div>
+            {% endif %}
         </div>
         {% endif %}
     </div>
@@ -380,12 +1285,12 @@
                         </div>
                         <div class="h-8 w-px bg-gray-700 hidden sm:block"></div>
                         <div class="flex flex-wrap gap-2">
-                            <button @click="modalTab = 'settings'" :class="modalTab === 'settings' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Settings &amp; Templates</button>
-                            <button @click="modalTab = 'users'; fetchOverrides();" :class="modalTab === 'users' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">User Overrides</button>
-                            <button @click="modalTab = 'revisions'; fetchRevisions();" :class="modalTab === 'revisions' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Revision History</button>
+                            <button type="button" @click="modalTab = 'settings'" :class="modalTab === 'settings' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Settings &amp; Templates</button>
+                            <button type="button" @click="modalTab = 'users'; fetchOverrides();" :class="modalTab === 'users' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">User Overrides</button>
+                            <button type="button" @click="modalTab = 'revisions'; fetchRevisions();" :class="modalTab === 'revisions' ? 'bg-gray-700 text-white' : 'text-gray-400 hover:text-white'" class="px-3 py-1 rounded text-sm transition">Revision History</button>
                         </div>
                     </div>
-                    <button @click="show = false" class="text-gray-500 hover:text-gray-300"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                    <button type="button" @click="show = false" class="text-gray-500 hover:text-gray-300"><svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
                 </div>
 
                 <div class="p-6 overflow-y-auto flex-grow bg-gray-800">
@@ -477,7 +1382,7 @@
                                             Advanced: Edit Raw HTML
                                         </button>
                                         <div class="flex flex-wrap gap-2">
-                                            <button type="button" @click="$dispatch('open-image-picker', 'domain')" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                            <button type="button" @click="$dispatch('open-image-picker', { target: 'domain', context: 'admin', domainName: domain ? domain.domain_name : '' })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
                                             <button type="button" @click="$dispatch('open-sanitizer', 'domain')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Import HTML</button>
                                             <button type="button" @click="$dispatch('open-preview', { mode: 'domain', html: document.getElementById('domain-raw-html-editor').value, footerEnabled: footerEnabled, footerHtml: document.getElementById('footer-raw-html-editor').value, domainName: domain.domain_name, customAttributes: customAttributes.filter(c => c.key.trim() || c.authentik_attr.trim()) })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Live Preview</button>
                                         </div>
@@ -522,7 +1427,7 @@
                                             Advanced: Edit Footer Raw HTML
                                         </button>
                                         <div class="flex flex-wrap gap-2">
-                                            <button type="button" @click="$dispatch('open-image-picker', 'footer')" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                            <button type="button" @click="$dispatch('open-image-picker', { target: 'footer', context: 'admin', domainName: domain ? domain.domain_name : '' })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
                                             <button type="button" @click="$dispatch('open-sanitizer', 'footer')" class="bg-green-700 hover:bg-green-600 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Import HTML</button>
                                             <button type="button" @click="$dispatch('open-preview', { mode: 'footer', html: document.getElementById('domain-raw-html-editor').value, footerHtml: document.getElementById('footer-raw-html-editor').value, domainName: domain.domain_name, customAttributes: customAttributes.filter(c => c.key.trim() || c.authentik_attr.trim()) })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Preview With Footer</button>
                                         </div>
@@ -584,7 +1489,7 @@
                                         Advanced: Edit Raw HTML
                                     </button>
                                     <div class="flex flex-wrap gap-2">
-                                        <button type="button" @click="$dispatch('open-image-picker', 'admin')" :disabled="editingUserDisabled" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-40 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
+                                        <button type="button" @click="$dispatch('open-image-picker', { target: 'admin', context: 'admin', domainName: domain ? domain.domain_name : '' })" :disabled="editingUserDisabled" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-40 border border-gray-600 text-white px-3 py-1.5 rounded text-sm transition">Insert Image</button>
                                         <button type="button" @click="$dispatch('open-sanitizer', 'admin')" :disabled="editingUserDisabled" class="bg-green-700 hover:bg-green-600 disabled:opacity-40 border border-green-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Import HTML</button>
                                         <button type="button" @click="$dispatch('open-preview', { mode: 'admin_user', html: document.getElementById('admin-raw-html-editor').value, targetEmail: editingUserEmail, domainName: domain.domain_name, isDisabled: editingUserDisabled })" class="bg-gray-700 hover:bg-gray-600 border border-gray-600 text-white px-3 py-1.5 rounded shadow-sm text-sm transition">Live Preview</button>
                                     </div>
@@ -668,7 +1573,181 @@
         </div>
     </div>
 
-    <!-- IMPORT HTML MODAL (Server-Side Sanitization) -->
+    <!-- ASSET METADATA & PERMISSIONS MODAL -->
+    <div x-data="assetMetaModal()" @open-asset-meta.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[72] overflow-y-auto">
+        <div class="flex items-center justify-center min-h-screen px-4 py-8">
+            <div class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm" @click="show = false"></div>
+            <div class="relative bg-gray-800 rounded-lg border border-gray-700 shadow-2xl w-full max-w-lg overflow-hidden">
+                <div class="px-6 py-4 bg-gray-900 border-b border-gray-700 flex justify-between items-center">
+                    <h3 class="text-lg font-bold text-white">Asset Settings &amp; Visibility</h3>
+                    <button type="button" @click="show = false" class="text-gray-400 hover:text-white">×</button>
+                </div>
+                <div class="p-6 space-y-4">
+                    <div>
+                        <label class="block text-xs text-gray-400 mb-1">Display Name</label>
+                        <input type="text" x-model="originalName" class="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-sm text-white">
+                    </div>
+                    <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                        <input type="checkbox" x-model="visibleToUsers" class="rounded bg-gray-900 border-gray-700">
+                        <span>Visible to users in their signature Image Picker (read-only)</span>
+                    </label>
+                    <template x-if="isGlobalAdmin && scope === 'global'">
+                        <div class="space-y-3 border-t border-gray-700 pt-3">
+                            <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" x-model="domainAdminCanEdit" class="rounded bg-gray-900 border-gray-700">
+                                <span>Allow assigned Domain Admins to Crop/Edit this asset</span>
+                            </label>
+                            <label class="flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+                                <input type="checkbox" x-model="allDomains" class="rounded bg-gray-900 border-gray-700">
+                                <span>Assign to ALL domains</span>
+                            </label>
+                            <div x-show="!allDomains" class="bg-gray-900 border border-gray-700 rounded p-3 max-h-36 overflow-y-auto space-y-1.5">
+                                <template x-for="d in domains" :key="d.id">
+                                    <label class="flex items-center gap-2 text-xs text-gray-200 cursor-pointer">
+                                        <input type="checkbox" :value="d.id" x-model="assignedDomainIds" class="rounded bg-gray-800 border-gray-600">
+                                        <span x-text="d.domain_name"></span>
+                                    </label>
+                                </template>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+                <div class="px-6 py-4 bg-gray-900 border-t border-gray-700 flex justify-end gap-3">
+                    <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded text-sm">Cancel</button>
+                    <button type="button" @click="save()" :disabled="saving" class="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded text-sm font-medium">Save</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- NON-DESTRUCTIVE IMAGE CROP & EDIT MODAL -->
+    <div x-data="imageEditorModal()" @open-image-editor.window="open($event.detail)" @pointermove.window="onPointerMove($event)" @pointerup.window="onPointerUp($event)" @keydown.escape.window="close()" x-show="show" style="display: none;" class="fixed inset-0 z-[82] overflow-y-auto">
+        <div class="flex items-center justify-center min-h-screen px-4 py-6">
+            <div class="fixed inset-0 bg-gray-900/90 backdrop-blur-sm" @click="close()"></div>
+            <div class="relative bg-gray-800 rounded-lg border border-gray-700 shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[92vh]">
+                <div class="px-6 py-4 bg-gray-900 border-b border-gray-700 flex flex-wrap justify-between items-center gap-3">
+                    <div>
+                        <h3 class="text-lg font-bold text-white">Non-Destructive Image Editor</h3>
+                        <p class="text-xs text-gray-400" x-text="asset ? (asset.original_name + ' • Original: ' + asset.orig_width + '×' + asset.orig_height + ' px') : ''"></p>
+                    </div>
+                    <button type="button" @click="close()" class="text-gray-400 hover:text-white"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
+                </div>
+
+                <div class="p-6 overflow-y-auto flex-1 space-y-4">
+                    <div x-show="asset && asset.scope === 'global'" class="bg-amber-900/40 border border-amber-700 text-amber-200 rounded-lg p-3 text-xs">
+                        <strong>Shared Global Asset:</strong> Edits here update the hosted image across all domains where it is assigned. Original pixels are preserved so changes can be reverted anytime.
+                    </div>
+                    <div x-show="asset && asset.is_animated" class="bg-purple-900/40 border border-purple-700 text-purple-200 rounded-lg p-3 text-xs">
+                        <strong>Animated GIF Notice:</strong> Applying crop or transform edits converts the active copy to a static first-frame GIF. You can restore the animated original later via <strong>Revert to Original</strong>.
+                    </div>
+
+                    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                        <!-- Interactive Crop Canvas Area -->
+                        <div :class="canvasBgMode === 'checker-dark' ? 'osw-checker-dark' : (canvasBgMode === 'checker-light' ? 'osw-checker-light' : 'bg-gray-950')" class="lg:col-span-2 border border-gray-700 rounded-lg p-4 flex items-center justify-center min-h-[300px]">
+                            <div x-show="loading" class="text-sm text-gray-400">Loading original image...</div>
+                            <div x-show="!loading && transformedDataUrl" x-ref="stageContainer" class="relative inline-block select-none touch-none max-w-full">
+                                <img x-ref="stageImg" :src="transformedDataUrl" alt="Edit stage" class="max-h-[420px] max-w-full block pointer-events-none">
+                                <!-- Crop Box Overlay -->
+                                <div x-show="cropEnabled" @pointerdown.stop.prevent="startDrag('move', $event)"
+                                    :style="cropBoxStyle"
+                                    class="absolute border-2 border-blue-400 bg-blue-500/15 cursor-move shadow-[0_0_0_9999px_rgba(0,0,0,0.5)]">
+                                    <div @pointerdown.stop.prevent="startDrag('nw', $event)" class="absolute -top-1.5 -left-1.5 w-3.5 h-3.5 bg-white border border-blue-600 rounded-sm cursor-nwse-resize"></div>
+                                    <div @pointerdown.stop.prevent="startDrag('ne', $event)" class="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 bg-white border border-blue-600 rounded-sm cursor-nesw-resize"></div>
+                                    <div @pointerdown.stop.prevent="startDrag('sw', $event)" class="absolute -bottom-1.5 -left-1.5 w-3.5 h-3.5 bg-white border border-blue-600 rounded-sm cursor-nesw-resize"></div>
+                                    <div @pointerdown.stop.prevent="startDrag('se', $event)" class="absolute -bottom-1.5 -right-1.5 w-3.5 h-3.5 bg-white border border-blue-600 rounded-sm cursor-nwse-resize"></div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Transform & Resize Controls -->
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-4 space-y-5">
+                            <div>
+                                <h4 class="text-xs font-semibold text-gray-400 uppercase mb-2">Orientation</h4>
+                                <div class="grid grid-cols-2 gap-2 text-xs">
+                                    <button type="button" @click="rotateStep(-90)" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-white py-2 rounded">↺ Rotate -90°</button>
+                                    <button type="button" @click="rotateStep(90)" class="bg-gray-800 hover:bg-gray-700 border border-gray-700 text-white py-2 rounded">↻ Rotate +90°</button>
+                                    <button type="button" @click="toggleFlip('h')" :class="flipH ? 'bg-blue-600 border-blue-500' : 'bg-gray-800 border-gray-700'" class="border text-white py-2 rounded">⇄ Flip Horiz</button>
+                                    <button type="button" @click="toggleFlip('v')" :class="flipV ? 'bg-blue-600 border-blue-500' : 'bg-gray-800 border-gray-700'" class="border text-white py-2 rounded">⇅ Flip Vert</button>
+                                </div>
+                            </div>
+
+                            <div class="space-y-2 border-t border-gray-800 pt-3">
+                                <div class="flex items-center justify-between">
+                                    <h4 class="text-xs font-semibold text-gray-400 uppercase">Crop</h4>
+                                    <label class="flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer">
+                                        <input type="checkbox" x-model="cropEnabled" class="rounded bg-gray-800 border-gray-600">
+                                        <span>Enable Crop</span>
+                                    </label>
+                                </div>
+                                <div x-show="cropEnabled" class="space-y-2">
+                                    <div class="flex flex-wrap gap-1.5 text-xs">
+                                        <button type="button" @click="setAspectPreset(null)" :class="aspectPreset === null ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-2.5 py-1 rounded border border-gray-700">Free</button>
+                                        <button type="button" @click="setAspectPreset(1)" :class="aspectPreset === 1 ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-2.5 py-1 rounded border border-gray-700">1:1</button>
+                                        <button type="button" @click="setAspectPreset(16/9)" :class="aspectPreset === 16/9 ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-2.5 py-1 rounded border border-gray-700">16:9</button>
+                                        <button type="button" @click="setAspectPreset(4/3)" :class="aspectPreset === 4/3 ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-2.5 py-1 rounded border border-gray-700">4:3</button>
+                                        <button type="button" @click="setAspectPreset(3)" :class="aspectPreset === 3 ? 'bg-blue-600 text-white' : 'bg-gray-800 text-gray-300'" class="px-2.5 py-1 rounded border border-gray-700">3:1</button>
+                                    </div>
+                                    <p class="text-[11px] font-mono text-gray-400" x-text="cropReadout"></p>
+                                </div>
+                            </div>
+
+                            <div class="space-y-2 border-t border-gray-800 pt-3">
+                                <div class="flex items-center justify-between">
+                                    <h4 class="text-xs font-semibold text-gray-400 uppercase">Resize Output (Optional)</h4>
+                                    <label class="flex items-center gap-1.5 text-xs text-gray-300 cursor-pointer">
+                                        <input type="checkbox" x-model="lockAspect" class="rounded bg-gray-800 border-gray-600">
+                                        <span>Lock Aspect</span>
+                                    </label>
+                                </div>
+                                <div class="grid grid-cols-2 gap-2">
+                                    <div>
+                                        <label class="block text-[11px] text-gray-500">Width (px)</label>
+                                        <input type="number" min="16" max="4096" x-model="resizeW" @input="onResizeInput('w')" placeholder="Auto" class="w-full bg-gray-950 border border-gray-700 rounded px-2.5 py-1.5 text-xs text-white">
+                                    </div>
+                                    <div>
+                                        <label class="block text-[11px] text-gray-500">Height (px)</label>
+                                        <input type="number" min="16" max="4096" x-model="resizeH" @input="onResizeInput('h')" placeholder="Auto" class="w-full bg-gray-950 border border-gray-700 rounded px-2.5 py-1.5 text-xs text-white">
+                                    </div>
+                                </div>
+                                <div class="pt-1">
+                                    <span class="block text-[11px] text-gray-500 mb-1">Signature Width Presets</span>
+                                    <div class="grid grid-cols-4 gap-1.5">
+                                        <button type="button" @click="applyWidthPreset(120)" class="px-2 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-[11px] text-gray-200">120px</button>
+                                        <button type="button" @click="applyWidthPreset(180)" class="px-2 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-[11px] text-gray-200">180px</button>
+                                        <button type="button" @click="applyWidthPreset(240)" class="px-2 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-[11px] text-gray-200">240px</button>
+                                        <button type="button" @click="applyWidthPreset(320)" class="px-2 py-1 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded text-[11px] text-gray-200">320px</button>
+                                    </div>
+                                </div>
+                                <div class="pt-1">
+                                    <span class="block text-[11px] text-gray-500 mb-1">Transparency Preview Grid</span>
+                                    <div class="grid grid-cols-3 gap-1.5">
+                                        <button type="button" @click="canvasBgMode = 'checker-dark'" :class="canvasBgMode === 'checker-dark' ? 'bg-blue-600 text-white border-blue-500' : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'" class="px-2 py-1 border rounded text-[11px] transition">Dark Grid</button>
+                                        <button type="button" @click="canvasBgMode = 'checker-light'" :class="canvasBgMode === 'checker-light' ? 'bg-blue-600 text-white border-blue-500' : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'" class="px-2 py-1 border rounded text-[11px] transition">Light Grid</button>
+                                        <button type="button" @click="canvasBgMode = 'solid'" :class="canvasBgMode === 'solid' ? 'bg-blue-600 text-white border-blue-500' : 'bg-gray-800 text-gray-300 border-gray-700 hover:bg-gray-700'" class="px-2 py-1 border rounded text-[11px] transition">Solid</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="px-6 py-4 bg-gray-900 border-t border-gray-700 flex flex-wrap justify-between items-center gap-3">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" @click="revertToOriginal()" :disabled="saving" class="px-4 py-2 bg-red-800 hover:bg-red-700 disabled:opacity-40 text-white rounded text-sm">Revert to Original</button>
+                        <button type="button" @click="resetTransforms()" :disabled="saving" class="px-3 py-2 bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-gray-200 rounded text-sm">Reset Transforms</button>
+                    </div>
+                    <div class="flex gap-3">
+                        <button type="button" @click="close()" class="px-4 py-2 bg-gray-700 text-gray-200 rounded text-sm">Cancel</button>
+                        <button type="button" @click="saveEdits()" :disabled="saving || loading" class="px-5 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white rounded text-sm font-medium">
+                            <span x-text="saving ? 'Applying...' : 'Save Edits'"></span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- IMPORT HTML MODAL -->
     <div x-data="sanitizerModal()" @open-sanitizer.window="open($event.detail, $refs.sanitizerInput)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[70] overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
             <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
@@ -682,7 +1761,7 @@
                 </div>
                 <div class="bg-gray-900 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
                     <button type="button" @click="submit()" :disabled="loading" class="ml-3 px-6 py-2 bg-blue-600 text-white rounded hover:bg-blue-500 disabled:opacity-50 text-sm font-medium transition shadow">
-                        <span x-text="loading ? 'Sanitizing...' : 'Sanitize & Import'"></span>
+                        <span x-text="loading ? 'Sanitizing...' : 'Sanitize &amp; Import'"></span>
                     </button>
                     <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium transition">Cancel</button>
                 </div>
@@ -753,7 +1832,7 @@
                     </div>
                     <div>
                         <h4 class="font-semibold text-white mb-1.5">4. Hosted Images vs. Base64</h4>
-                        <p class="text-gray-400">Use <strong>Insert Image</strong> to pick a company logo uploaded by an admin (clean HTTPS URLs) rather than pasting raw images, which Outlook and Gmail often block.</p>
+                        <p class="text-gray-400">Use <strong>Insert Image</strong> to pick uploaded personal or company logos (clean HTTPS URLs) and crop/resize them non-destructively rather than pasting raw images, which Outlook and Gmail often block.</p>
                     </div>
                 </div>
                 <div class="bg-gray-900 px-6 py-3 flex justify-end border-t border-gray-700">
@@ -764,7 +1843,7 @@
     </div>
 
     <!-- HOSTED IMAGE PICKER MODAL -->
-    <div x-data="imagePickerModal()" @open-image-picker.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[75] overflow-y-auto">
+    <div x-data="imagePickerModal()" @open-image-picker.window="open($event.detail)" @assets-updated.window="if (show) fetchPickerAssets()" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[75] overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4 pt-4 pb-20 text-center sm:p-0">
             <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
             <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-2xl border border-gray-700 sm:my-8 sm:align-middle sm:max-w-2xl w-full">
@@ -773,17 +1852,33 @@
                     <button type="button" @click="show = false" class="text-gray-400 hover:text-white"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg></button>
                 </div>
                 <div class="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
+                    <template x-if="target === 'personal' && canUploadPersonal">
+                        <div class="flex items-center justify-between bg-gray-900 p-3 rounded border border-gray-700">
+                            <span class="text-xs text-gray-300">Upload a new personal image straight into your bin:</span>
+                            <div class="flex items-center gap-2">
+                                <input type="file" x-ref="pickerFileInput" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" @change="uploadPersonalInPicker($event)" class="hidden">
+                                <button type="button" @click="$refs.pickerFileInput.click()" :disabled="uploading" class="bg-blue-600 hover:bg-blue-500 text-white text-xs px-3 py-1.5 rounded">+ Upload Personal Image</button>
+                            </div>
+                        </div>
+                    </template>
+
                     <div>
-                        <h4 class="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Uploaded Company Assets</h4>
-                        <div x-show="assets.length === 0" class="text-sm text-gray-500 bg-gray-900 p-4 rounded border border-gray-700">No hosted assets uploaded yet. Admins can upload images in Admin → Image Assets.</div>
+                        <h4 class="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Available Hosted Assets</h4>
+                        <div x-show="assets.length === 0" class="text-sm text-gray-500 bg-gray-900 p-4 rounded border border-gray-700">No hosted assets available for this context yet.</div>
                         <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
                             <template x-for="asset in assets" :key="asset.id">
-                                <button type="button" @click="insertUrl(asset.public_url, asset.original_name)" class="bg-gray-900 hover:border-blue-500 border border-gray-700 rounded-lg p-2 text-left transition flex flex-col gap-2">
-                                    <div class="h-20 bg-white rounded flex items-center justify-center p-2">
-                                        <img :src="asset.url" :alt="asset.original_name" class="max-h-full max-w-full object-contain">
+                                <div class="bg-gray-900 border border-gray-700 rounded-lg p-2 flex flex-col gap-2">
+                                    <button type="button" @click="insertUrl(asset.public_url, asset.original_name)" class="text-left hover:opacity-90 transition flex flex-col gap-1.5">
+                                        <div class="h-20 bg-white rounded flex items-center justify-center p-2">
+                                            <img :src="asset.url" :alt="asset.original_name" class="max-h-full max-w-full object-contain">
+                                        </div>
+                                        <span class="text-xs text-gray-200 truncate block" x-text="asset.original_name"></span>
+                                    </button>
+                                    <div class="flex items-center justify-between gap-1 text-[10px]">
+                                        <span class="px-1.5 py-0.5 rounded bg-gray-800 text-gray-400" x-text="asset.scope === 'personal' ? 'Personal' : (asset.scope === 'domain' ? (asset.can_edit ? 'Domain' : 'Domain (RO)') : (asset.can_edit ? 'Global' : 'Global (RO)'))"></span>
+                                        <button type="button" x-show="asset.can_edit" @click="$dispatch('open-image-editor', asset)" class="text-blue-400 hover:text-blue-300">Crop/Edit</button>
                                     </div>
-                                    <span class="text-xs text-gray-300 truncate block" x-text="asset.original_name"></span>
-                                </button>
+                                </div>
                             </template>
                         </div>
                     </div>
@@ -800,6 +1895,7 @@
     </div>
 
     <!-- ADD DOMAIN MODAL -->
+    {% if is_global_admin %}
     <div x-data="{ show: false, domainName: '' }" @open-add-domain.window="show = true; domainName = ''; setTimeout(() => $refs.domainInput.focus(), 100);" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[60] overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4">
             <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
@@ -815,9 +1911,10 @@
             </div>
         </div>
     </div>
+    {% endif %}
 
     <!-- CONFIRMATION MODAL -->
-    <div x-data="confirmModal()" @open-confirm.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[80] overflow-y-auto">
+    <div x-data="confirmModal()" @open-confirm.window="open($event.detail)" @keydown.escape.window="show = false" x-show="show" style="display: none;" class="fixed inset-0 z-[90] overflow-y-auto">
         <div class="flex items-center justify-center min-h-screen px-4">
             <div x-show="show" class="fixed inset-0 bg-gray-900/80 backdrop-blur-sm transition-opacity" @click="show = false"></div>
             <div x-show="show" class="relative inline-block align-bottom bg-gray-800 rounded-lg text-left overflow-hidden shadow-xl border border-gray-700 sm:max-w-lg w-full transform transition-all">
@@ -828,10 +1925,16 @@
                     <div class="mt-3 text-center sm:mt-0 sm:ml-4 sm:text-left">
                         <h3 class="text-lg font-medium text-white" x-text="title"></h3>
                         <p class="text-sm text-gray-300 mt-2" x-text="message"></p>
+                        <p x-show="loadingUsage" class="text-xs text-gray-400 mt-2">Checking active signature references...</p>
+                        <div x-show="assetUsage && assetUsage.total_references > 0" class="mt-3 rounded-lg border border-amber-700/70 bg-amber-950/60 p-3 text-left text-xs text-amber-200 space-y-1">
+                            <div class="font-semibold" x-text="'In-Use Warning: referenced by ' + (assetUsage ? assetUsage.total_references : 0) + ' signature(s).'"></div>
+                            <div x-text="'Templates: ' + (assetUsage ? assetUsage.domain_template_count : 0) + ' · Footers: ' + (assetUsage ? assetUsage.domain_footer_count : 0) + ' · User Overrides: ' + (assetUsage ? assetUsage.user_override_count : 0)"></div>
+                            <div x-show="assetUsage && assetUsage.domain_names && assetUsage.domain_names.length > 0" class="text-amber-300" x-text="'Domains: ' + (assetUsage && assetUsage.domain_names ? assetUsage.domain_names.join(', ') : '')"></div>
+                        </div>
                     </div>
                 </div>
                 <div class="bg-gray-800/50 px-6 py-4 flex flex-row-reverse border-t border-gray-700">
-                    <button type="button" @click="$dispatch('confirm-action', {domain: domain, action: action, targetId: targetId}); show = false;" class="ml-3 px-4 py-2 text-white rounded text-sm font-medium" :class="destructive ? 'bg-red-600 hover:bg-red-700' : 'bg-yellow-600 hover:bg-yellow-700'">Confirm</button>
+                    <button type="button" @click="$dispatch('confirm-action', {domain: domain, action: action, targetId: targetId, targetEmail: targetEmail}); show = false;" class="ml-3 px-4 py-2 text-white rounded text-sm font-medium" :class="destructive ? 'bg-red-600 hover:bg-red-700' : 'bg-yellow-600 hover:bg-yellow-700'">Confirm</button>
                     <button type="button" @click="show = false" class="px-4 py-2 bg-gray-700 text-gray-200 rounded hover:bg-gray-600 border border-gray-600 text-sm font-medium">Cancel</button>
                 </div>
             </div>
