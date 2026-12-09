@@ -18,18 +18,21 @@ import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
 
 from config import APP_VERSION, Settings
 from database import (
     AuditLogDB,
     create_session_factory,
     get_app_settings,
+    invalidate_app_settings_cache,
     set_app_settings,
     setting_bool,
     setting_int,
@@ -43,6 +46,8 @@ logger = logging.getLogger("opensigweave.backups")
 ENC_MAGIC = b"OSWENC1\n"
 MIN_PASSPHRASE_LENGTH = 12
 ALLOWED_BRANDING_FILES = {"logo.png", "favicon.ico", "settings.json"}
+MAX_BACKUP_MEMBERS = 10_000
+MAX_MANIFEST_BYTES = 5 * 1024 * 1024
 
 BACKUP_RESTORE_LOCK = threading.RLock()
 
@@ -105,14 +110,15 @@ def is_branding_dir_writable(branding_dir: Path) -> bool:
         return False
 
 
-def create_backup_archive(
+def create_backup_archive_to_file(
     settings: Settings,
     db_engine: Engine,
+    dest_path: Path,
     *,
     trigger: str,
     include_env: bool = False,
-) -> tuple[bytes, dict[str, Any]]:
-    """Build a verified WAL-safe .tar.gz backup archive in memory and return (bytes, manifest)."""
+) -> dict[str, Any]:
+    """Stream a verified WAL-safe .tar.gz backup archive directly to `dest_path` and return manifest."""
     clean_trigger = "".join(ch for ch in (trigger or "manual").lower() if ch.isalnum() or ch == "-") or "manual"
     src_db_path = _sqlite_db_path(db_engine)
     if not src_db_path.is_file():
@@ -184,13 +190,33 @@ def create_backup_archive(
         manifest_path = staging / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
 
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tar:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(dest_path, mode="w:gz") as tar:
             tar.add(manifest_path, arcname="manifest.json", filter=_tar_strip_metadata)
             for rel in sorted(file_hashes.keys()):
                 tar.add(staging / rel, arcname=rel, filter=_tar_strip_metadata)
 
-        return tar_buf.getvalue(), manifest
+        return manifest
+
+
+def create_backup_archive(
+    settings: Settings,
+    db_engine: Engine,
+    *,
+    trigger: str,
+    include_env: bool = False,
+) -> tuple[bytes, dict[str, Any]]:
+    """Build a verified WAL-safe .tar.gz backup archive and return (bytes, manifest)."""
+    with tempfile.TemporaryDirectory(prefix="osw-bak-mem-") as tmp_dir_str:
+        tar_path = Path(tmp_dir_str) / "backup.tar.gz"
+        manifest = create_backup_archive_to_file(
+            settings,
+            db_engine,
+            tar_path,
+            trigger=trigger,
+            include_env=include_env,
+        )
+        return tar_path.read_bytes(), manifest
 
 
 def save_backup_to_disk(
@@ -202,12 +228,6 @@ def save_backup_to_disk(
     """Create a data-only .tar.gz backup archive (never containing .env) and save to DATA_DIR/backups."""
     clean_trigger = "".join(ch for ch in (trigger or "manual").lower() if ch.isalnum() or ch == "-") or "manual"
     with BACKUP_RESTORE_LOCK:
-        archive_bytes, manifest = create_backup_archive(
-            settings,
-            db_engine,
-            trigger=clean_trigger,
-            include_env=False,
-        )
         settings.backups_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(settings.backups_dir, 0o700)
@@ -224,10 +244,17 @@ def save_backup_to_disk(
             counter += 1
 
         fd, tmp_name = tempfile.mkstemp(prefix=".bak-", dir=str(settings.backups_dir))
+        os.close(fd)
         tmp_path = Path(tmp_name)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(archive_bytes)
+            manifest = create_backup_archive_to_file(
+                settings,
+                db_engine,
+                tmp_path,
+                trigger=clean_trigger,
+                include_env=False,
+            )
+            size_bytes = tmp_path.stat().st_size
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, dest_path)
         except Exception:
@@ -237,7 +264,7 @@ def save_backup_to_disk(
 
         return {
             "filename": filename,
-            "size_bytes": len(archive_bytes),
+            "size_bytes": size_bytes,
             "created_at": manifest["created_at"],
             "trigger": clean_trigger,
             "app_version": manifest["app_version"],
@@ -273,6 +300,130 @@ def encrypt_backup_bytes(tar_gz_bytes: bytes, passphrase: str, *, includes_env: 
     header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ciphertext = AESGCM(key).encrypt(nonce, tar_gz_bytes, associated_data=header_bytes)
     return ENC_MAGIC + struct.pack(">I", len(header_bytes)) + header_bytes + ciphertext
+
+
+def encrypt_backup_file(
+    src_tar_path: Path,
+    dest_enc_path: Path,
+    passphrase: str,
+    *,
+    includes_env: bool,
+) -> int:
+    """Stream-encrypt a .tar.gz file using scrypt + AES-256-GCM to `dest_enc_path`."""
+    if not passphrase or len(passphrase) < MIN_PASSPHRASE_LENGTH:
+        raise ValueError(f"Passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters long.")
+
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    n_param, r_param, p_param = 2**15, 8, 1
+    kdf = Scrypt(salt=salt, length=32, n=n_param, r=r_param, p=p_param)
+    key = kdf.derive(passphrase.encode("utf-8"))
+
+    header = {
+        "v": 1,
+        "kdf": "scrypt",
+        "n": n_param,
+        "r": r_param,
+        "p": p_param,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "includes_env": bool(includes_env),
+        "created_at": utc_now_iso(),
+    }
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+    encryptor.authenticate_additional_data(header_bytes)
+
+    with src_tar_path.open("rb") as src_f, dest_enc_path.open("wb") as dst_f:
+        dst_f.write(ENC_MAGIC)
+        dst_f.write(struct.pack(">I", len(header_bytes)))
+        dst_f.write(header_bytes)
+        while True:
+            chunk = src_f.read(65536)
+            if not chunk:
+                break
+            dst_f.write(encryptor.update(chunk))
+        dst_f.write(encryptor.finalize())
+        dst_f.write(encryptor.tag)
+
+    return int(dest_enc_path.stat().st_size)
+
+
+def _parse_encrypted_header(file_obj: Any, total_len: int) -> tuple[bytes, dict[str, Any], int, int]:
+    magic = file_obj.read(len(ENC_MAGIC))
+    if magic != ENC_MAGIC:
+        raise ValueError("Not a valid OpenSigWeave encrypted backup.")
+    offset = len(ENC_MAGIC)
+    len_bytes = file_obj.read(4)
+    if len(len_bytes) < 4:
+        raise ValueError("Encrypted backup header is truncated.")
+    (header_len,) = struct.unpack(">I", len_bytes)
+    offset += 4
+    if header_len <= 0 or header_len > 8192 or total_len < offset + header_len + 16:
+        raise ValueError("Encrypted backup header is malformed.")
+
+    header_bytes = file_obj.read(header_len)
+    ciphertext_offset = offset + header_len
+    try:
+        header = json.loads(header_bytes.decode("utf-8"))
+        if header.get("kdf") != "scrypt":
+            raise ValueError("Unsupported key derivation function.")
+        n_param = int(header["n"])
+        r_param = int(header["r"])
+        p_param = int(header["p"])
+        if n_param < 16384 or n_param > 2**18 or r_param < 1 or r_param > 16 or p_param < 1 or p_param > 4:
+            raise ValueError("Invalid scrypt parameters.")
+        base64.b64decode(header["salt"])
+        base64.b64decode(header["nonce"])
+    except Exception as exc:
+        raise ValueError("Corrupted encrypted backup metadata.") from exc
+    return header_bytes, header, ciphertext_offset, total_len
+
+
+def decrypt_backup_file(src_enc_path: Path, dest_tar_path: Path, passphrase: str) -> dict[str, Any]:
+    """Stream-decrypt and authenticate an .oswbak.enc file to `dest_tar_path` before tar extraction."""
+    if not passphrase:
+        raise ValueError("Passphrase is required to decrypt this backup.")
+    total_len = int(src_enc_path.stat().st_size)
+    with src_enc_path.open("rb") as src_f:
+        header_bytes, header, ciphertext_offset, _ = _parse_encrypted_header(src_f, total_len)
+        salt = base64.b64decode(header["salt"])
+        nonce = base64.b64decode(header["nonce"])
+        kdf = Scrypt(
+            salt=salt,
+            length=32,
+            n=int(header["n"]),
+            r=int(header["r"]),
+            p=int(header["p"]),
+        )
+        key = kdf.derive(passphrase.encode("utf-8"))
+
+        tag_offset = total_len - 16
+        src_f.seek(tag_offset)
+        tag = src_f.read(16)
+        if len(tag) != 16:
+            raise ValueError("Encrypted backup tag is truncated.")
+
+        decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce, tag)).decryptor()
+        decryptor.authenticate_additional_data(header_bytes)
+
+        src_f.seek(ciphertext_offset)
+        remaining = tag_offset - ciphertext_offset
+        try:
+            with dest_tar_path.open("wb") as dst_f:
+                while remaining > 0:
+                    chunk = src_f.read(min(65536, remaining))
+                    if not chunk:
+                        raise ValueError("Encrypted backup payload is truncated.")
+                    remaining -= len(chunk)
+                    dst_f.write(decryptor.update(chunk))
+                dst_f.write(decryptor.finalize())
+        except InvalidTag as exc:
+            dest_tar_path.unlink(missing_ok=True)
+            raise ValueError("Invalid passphrase or corrupted encrypted backup.") from exc
+
+    return header
 
 
 def decrypt_backup_bytes(raw_bytes: bytes, passphrase: str) -> tuple[bytes, dict[str, Any]]:
@@ -316,16 +467,32 @@ def decrypt_backup_bytes(raw_bytes: bytes, passphrase: str) -> tuple[bytes, dict
     return plaintext, header
 
 
+def _normalize_tar_member_name(name: str) -> str:
+    clean_name = name or ""
+    while clean_name.startswith("./"):
+        clean_name = clean_name[2:]
+    return clean_name.rstrip("/")
+
+
 def _read_manifest_from_file(path: Path) -> Optional[dict[str, Any]]:
     try:
         with tarfile.open(path, mode="r:gz") as tar:
-            member = tar.getmember("manifest.json")
-            if not member.isfile() or member.size > 5 * 1024 * 1024:
-                return None
-            extracted = tar.extractfile(member)
-            if not extracted:
-                return None
-            return json.loads(extracted.read().decode("utf-8"))
+            while True:
+                member = tar.next()
+                if member is None:
+                    return None
+                if _normalize_tar_member_name(member.name) != "manifest.json":
+                    continue
+                if not member.isfile() or member.size < 0 or member.size > MAX_MANIFEST_BYTES:
+                    return None
+                extracted = tar.extractfile(member)
+                if not extracted:
+                    return None
+                raw = extracted.read(MAX_MANIFEST_BYTES + 1)
+                if len(raw) > MAX_MANIFEST_BYTES:
+                    return None
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
 
@@ -388,53 +555,99 @@ def prune_scheduled_backups(settings: Settings, keep_count: int) -> int:
 
 def _stage_and_verify_archive(
     settings: Settings,
-    raw_bytes: bytes,
+    raw_bytes: Union[bytes, Path],
     staging: Path,
     *,
     passphrase: Optional[str] = None,
 ) -> tuple[dict[str, Any], int, bool]:
     """Safely unpack and verify checksums/SQLite integrity of an uploaded or stored archive inside `staging`."""
-    if not raw_bytes:
-        raise ValueError("Uploaded backup archive is empty.")
-    if len(raw_bytes) > settings.max_backup_upload_bytes:
-        raise ValueError("Backup archive exceeds maximum upload limit.")
+    if isinstance(raw_bytes, Path):
+        if not raw_bytes.is_file():
+            raise ValueError("Backup archive file is missing.")
+        raw_len = int(raw_bytes.stat().st_size)
+        if raw_len <= 0:
+            raise ValueError("Uploaded backup archive is empty.")
+        if raw_len > settings.max_backup_upload_bytes:
+            raise ValueError("Backup archive exceeds maximum upload limit.")
+        with raw_bytes.open("rb") as handle:
+            was_encrypted = handle.read(len(ENC_MAGIC)) == ENC_MAGIC
+        if was_encrypted:
+            dec_tar_path = staging.parent / f".dec-{staging.name}.tar.gz"
+            decrypt_backup_file(raw_bytes, dec_tar_path, passphrase or "")
+            tar_open_kwargs: dict[str, Any] = {"name": str(dec_tar_path), "mode": "r:gz"}
+        else:
+            dec_tar_path = None
+            tar_open_kwargs = {"name": str(raw_bytes), "mode": "r:gz"}
+    else:
+        if not raw_bytes:
+            raise ValueError("Uploaded backup archive is empty.")
+        if len(raw_bytes) > settings.max_backup_upload_bytes:
+            raise ValueError("Backup archive exceeds maximum upload limit.")
 
-    archive_bytes = raw_bytes
-    was_encrypted = raw_bytes.startswith(ENC_MAGIC)
-    if was_encrypted:
-        archive_bytes, _enc_header = decrypt_backup_bytes(raw_bytes, passphrase or "")
+        archive_bytes = raw_bytes
+        was_encrypted = raw_bytes.startswith(ENC_MAGIC)
+        if was_encrypted:
+            archive_bytes, _enc_header = decrypt_backup_bytes(raw_bytes, passphrase or "")
+        dec_tar_path = None
+        tar_open_kwargs = {"fileobj": io.BytesIO(archive_bytes), "mode": "r:gz"}
 
     total_uncompressed = 0
+    member_count = 0
+    seen_files: set[str] = set()
+    staging_root = staging.resolve()
+
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
-            for member in tar.getmembers():
-                clean_name = member.name
-                while clean_name.startswith("./"):
-                    clean_name = clean_name[2:]
-                clean_name = clean_name.rstrip("/")
+        with tarfile.open(**tar_open_kwargs) as tar:
+            while True:
+                member = tar.next()
+                if member is None:
+                    break
+                member_count += 1
+                if member_count > MAX_BACKUP_MEMBERS:
+                    raise ValueError("Backup archive exceeds maximum member count limit.")
+
+                clean_name = _normalize_tar_member_name(member.name)
                 if member.isdir() and clean_name in {"", ".", "assets", "branding"}:
                     continue
                 if not member.isfile():
                     raise ValueError(f"Unsafe or non-regular tar member rejected: {member.name}")
                 if not _is_allowed_archive_member(clean_name):
                     raise ValueError(f"Disallowed file path in backup archive: {member.name}")
+                if clean_name in seen_files:
+                    raise ValueError(f"Duplicate file path in backup archive: {clean_name}")
                 if member.size < 0:
                     raise ValueError("Invalid negative member size.")
-                total_uncompressed += int(member.size)
-                if total_uncompressed > settings.max_backup_uncompressed_bytes:
-                    raise ValueError("Backup archive exceeds maximum uncompressed size limit.")
+                if clean_name == "manifest.json" and member.size > MAX_MANIFEST_BYTES:
+                    raise ValueError("Backup manifest.json exceeds maximum allowed size.")
 
                 extracted = tar.extractfile(member)
                 if extracted is None:
                     raise ValueError(f"Failed to read archive member: {clean_name}")
                 out_file = (staging / clean_name).resolve()
-                if staging.resolve() not in out_file.parents and out_file != staging.resolve():
+                if staging_root not in out_file.parents and out_file != staging_root:
                     raise ValueError("Archive path traversal rejected.")
                 out_file.parent.mkdir(parents=True, exist_ok=True)
+
+                written = 0
                 with out_file.open("wb") as out_handle:
-                    shutil.copyfileobj(extracted, out_handle, length=65536)
+                    while True:
+                        chunk = extracted.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        total_uncompressed += len(chunk)
+                        if clean_name == "manifest.json" and written > MAX_MANIFEST_BYTES:
+                            raise ValueError("Backup manifest.json exceeds maximum allowed size.")
+                        if total_uncompressed > settings.max_backup_uncompressed_bytes:
+                            raise ValueError("Backup archive exceeds maximum uncompressed size limit.")
+                        out_handle.write(chunk)
+
+                seen_files.add(clean_name)
     except tarfile.TarError as exc:
         raise ValueError("Invalid or corrupted .tar.gz backup archive.") from exc
+    finally:
+        if dec_tar_path is not None:
+            dec_tar_path.unlink(missing_ok=True)
 
     manifest_path = staging / "manifest.json"
     if not manifest_path.is_file():
@@ -446,7 +659,7 @@ def _stage_and_verify_archive(
     except Exception as exc:
         raise ValueError("Backup manifest.json is invalid.") from exc
 
-    if not isinstance(files_meta, dict):
+    if not isinstance(manifest, dict) or not isinstance(files_meta, dict):
         raise ValueError("Backup manifest.json files index is invalid.")
 
     if schema_version > CURRENT_SCHEMA_VERSION:
@@ -454,16 +667,30 @@ def _stage_and_verify_archive(
             f"Backup was created by a newer schema version (v{schema_version}) than this server supports (v{CURRENT_SCHEMA_VERSION})."
         )
 
+    disk_files = {
+        p.relative_to(staging).as_posix()
+        for p in staging.rglob("*")
+        if p.is_file()
+    } - {"manifest.json"}
+    manifest_keys = set(files_meta.keys())
+    extra_files = sorted(disk_files - manifest_keys)
+    if extra_files:
+        raise ValueError(f"Backup archive contains unlisted file(s) missing from manifest.json: {', '.join(extra_files[:5])}")
+
     for rel_path, meta in files_meta.items():
         if not _is_allowed_archive_member(rel_path) or rel_path == "manifest.json":
             raise ValueError(f"Unexpected file listed in manifest: {rel_path}")
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid manifest metadata for {rel_path}.")
         candidate = staging / rel_path
         if not candidate.is_file():
             raise ValueError(f"Backup archive is missing expected file: {rel_path}")
-        expected_hash = str((meta or {}).get("sha256", "")).lower()
+        expected_hash = str(meta.get("sha256", "")).lower()
         actual_hash = _sha256_file(candidate)
         if not expected_hash or actual_hash != expected_hash:
             raise ValueError(f"Checksum mismatch for {rel_path}.")
+        if "size_bytes" in meta and candidate.stat().st_size != int(meta["size_bytes"]):
+            raise ValueError(f"File size mismatch for {rel_path}.")
 
     staged_db = staging / "opensigweave.db"
     if not staged_db.is_file():
@@ -488,13 +715,14 @@ def _stage_and_verify_archive(
 
 def inspect_backup_archive(
     settings: Settings,
-    raw_bytes: bytes,
+    raw_bytes: Union[bytes, Path],
     *,
     passphrase: Optional[str] = None,
 ) -> dict[str, Any]:
     """Inspect and verify a backup archive in isolation without touching live server state."""
     with tempfile.TemporaryDirectory(prefix="osw-inspect-") as tmp_dir_str:
-        staging = Path(tmp_dir_str)
+        staging = Path(tmp_dir_str) / "stage"
+        staging.mkdir(parents=True, exist_ok=True)
         manifest, schema_version, was_encrypted = _stage_and_verify_archive(
             settings,
             raw_bytes,
@@ -549,7 +777,7 @@ def inspect_backup_archive(
 def restore_backup_archive(
     settings: Settings,
     db_engine: Engine,
-    raw_bytes: bytes,
+    raw_bytes: Union[bytes, Path],
     *,
     passphrase: Optional[str] = None,
     restore_branding: bool = True,
@@ -560,7 +788,8 @@ def restore_backup_archive(
     warnings: list[str] = []
 
     with BACKUP_RESTORE_LOCK, tempfile.TemporaryDirectory(prefix="osw-restore-") as tmp_dir_str:
-        staging = Path(tmp_dir_str)
+        staging = Path(tmp_dir_str) / "stage"
+        staging.mkdir(parents=True, exist_ok=True)
         manifest, schema_version, _was_encrypted = _stage_and_verify_archive(
             settings,
             raw_bytes,
@@ -582,16 +811,17 @@ def restore_backup_archive(
         shutil.copy2(staged_db, tmp_db_dest)
         os.replace(tmp_db_dest, db_path)
         run_migrations(db_engine)
+        invalidate_app_settings_cache(db_engine)
 
-        # Swap assets directory atomically via staged replacement.
+        # Swap assets directory atomically, clearing pre-restore files even when archive has empty/no assets dir.
         staged_assets = staging / "assets"
         settings.assets_dir.mkdir(parents=True, exist_ok=True)
+        for existing in list(settings.assets_dir.iterdir()):
+            if existing.is_file() and (
+                is_safe_asset_filename(existing.name) or is_safe_original_asset_filename(existing.name)
+            ):
+                existing.unlink(missing_ok=True)
         if staged_assets.is_dir():
-            for existing in list(settings.assets_dir.iterdir()):
-                if existing.is_file() and (
-                    is_safe_asset_filename(existing.name) or is_safe_original_asset_filename(existing.name)
-                ):
-                    existing.unlink(missing_ok=True)
             for item in staged_assets.iterdir():
                 if item.is_file() and (
                     is_safe_asset_filename(item.name) or is_safe_original_asset_filename(item.name)
@@ -599,15 +829,15 @@ def restore_backup_archive(
                     shutil.copy2(item, settings.assets_dir / item.name)
                     os.chmod(settings.assets_dir / item.name, 0o644)
 
-        # Restore branding directory if requested and writable.
+        # Restore branding directory if requested and writable (clearing old branding files if absent from backup).
         branding_restored = False
         staged_branding = staging / "branding"
-        if restore_branding and staged_branding.is_dir():
+        if restore_branding:
             if is_branding_dir_writable(settings.branding_dir):
                 for name in ALLOWED_BRANDING_FILES:
                     dest_file = settings.branding_dir / name
                     src_file = staged_branding / name
-                    if src_file.is_file():
+                    if staged_branding.is_dir() and src_file.is_file():
                         shutil.copy2(src_file, dest_file)
                         os.chmod(dest_file, 0o644)
                     elif dest_file.is_file():
@@ -698,6 +928,16 @@ def is_scheduled_backup_due(settings_map: dict[str, str], now: Optional[datetime
     return last_run is None or last_run.date() < now_utc.date()
 
 
+def prune_old_audit_logs(db: Session, retention_days: int) -> int:
+    """Delete audit log rows older than `retention_days` days (0 disables pruning)."""
+    days = int(retention_days or 0)
+    if days <= 0:
+        return 0
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deleted = db.query(AuditLogDB).filter(AuditLogDB.timestamp < cutoff_iso).delete(synchronize_session=False)
+    return int(deleted or 0)
+
+
 def run_scheduled_backup_tick(settings: Settings, db_engine: Engine) -> Optional[dict[str, Any]]:
     """Run one serialized scheduler tick using an advisory file lock across workers."""
     settings.backups_dir.mkdir(parents=True, exist_ok=True)
@@ -713,6 +953,11 @@ def run_scheduled_backup_tick(settings: Settings, db_engine: Engine) -> Optional
         try:
             with session_factory() as db:
                 cfg = get_app_settings(db)
+                audit_retention_days = setting_int(cfg, "audit_log_retention_days", 0, minimum=0)
+                if audit_retention_days > 0:
+                    pruned_audit = prune_old_audit_logs(db, audit_retention_days)
+                    if pruned_audit > 0:
+                        db.commit()
                 if not is_scheduled_backup_due(cfg):
                     return None
                 retention = setting_int(cfg, "backup_retention_count", 7, minimum=1)
@@ -732,6 +977,7 @@ def run_scheduled_backup_tick(settings: Settings, db_engine: Engine) -> Optional
                     )
                 )
                 db.commit()
+            invalidate_app_settings_cache(db_engine)
             return result
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)

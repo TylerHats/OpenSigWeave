@@ -15,13 +15,21 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+import anyio
 import nh3
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import HTTPException, Header, Request, status
 from sqlalchemy.orm import Session
 
-from database import DelegatedUserDB, DelegatedUserDomainDB, DelegatedUserSignatureDB, DomainDB
+from database import (
+    DelegatedUserDB,
+    DelegatedUserDomainDB,
+    DelegatedUserSignatureDB,
+    DomainDB,
+    get_app_settings,
+    get_cached_app_setting_fast,
+)
 
 ALLOWED_TAGS: set[str] = {
     "a",
@@ -128,7 +136,8 @@ RESERVED_TEMPLATE_KEYS: set[str] = {
 
 _BODY_EXTRACT_RE = re.compile(r"<body[^>]*>(.*?)</body>", re.IGNORECASE | re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_OPEN_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
+_TAG_ATTRS_RE_PART = r'(?:"[^"]*"|\'[^\']*\'|[^>"\'])*'
+_OPEN_TAG_RE = re.compile(rf"<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+{_TAG_ATTRS_RE_PART})?/?>")
 TEMPLATE_TOKEN_WS = r"(?:\s|&[nN][bB][sS][pP];|&#0*160;|&#[xX]0*[aA]0;)"
 _TEMPLATE_TOKEN_WS_ENTITY_RE = re.compile(r"(?:&[nN][bB][sS][pP];|&#0*160;|&#[xX]0*[aA]0;|\u00a0)")
 _TEMPLATE_TOKEN_RE = re.compile(
@@ -157,7 +166,13 @@ _SAFE_ORIG_ASSET_FILENAME_RE = re.compile(r"^orig_[a-f0-9]{32}\.(?:png|jpg|jpeg|
 _SAFE_BACKUP_FILENAME_RE = re.compile(r"^osw-backup-[0-9]{8}-[0-9]{6}-[a-z0-9-]+\.tar\.gz$")
 _STABLE_GIT_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.]+)?$")
 _HEX_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_EMPTY_HTML_RE = re.compile(r"^(?:<p[^>]*>\s*(?:<br\s*/?>|&nbsp;|\u00a0)?\s*</p>|<div[^>]*>\s*(?:<br\s*/?>|&nbsp;|\u00a0)?\s*</div>|<br\s*/?>|&nbsp;|\s)*$", re.IGNORECASE)
+_EMPTY_WS = r"(?:\s|&nbsp;|&#0*160;|&#x0*a0;|\u00a0)"
+_EMPTY_HTML_RE = re.compile(
+    rf"^(?:<p(?:\s+{_TAG_ATTRS_RE_PART})?>(?:{_EMPTY_WS}|<br(?:\s+{_TAG_ATTRS_RE_PART})?/?>)*</p>"
+    rf"|<div(?:\s+{_TAG_ATTRS_RE_PART})?>(?:{_EMPTY_WS}|<br(?:\s+{_TAG_ATTRS_RE_PART})?/?>)*</div>"
+    rf"|<br(?:\s+{_TAG_ATTRS_RE_PART})?/?>|{_EMPTY_WS})*$",
+    re.IGNORECASE,
+)
 
 
 def _sanitize_style_value(value: str) -> Optional[str]:
@@ -365,12 +380,19 @@ def validate_custom_attributes(items: Any) -> list[dict[str, str]]:
     return validated
 
 
+def format_byte_limit(max_bytes: int) -> str:
+    """Format byte size limits clearly as MB (when exact >= 1 MB) or KB."""
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)} MB"
+    return f"{max(1, max_bytes // 1024)} KB"
+
+
 def validate_image_bytes(data: bytes, max_bytes: int) -> tuple[str, str]:
     """Validate uploaded image bytes via magic bytes; explicitly block SVG/HTML."""
     if not data:
         raise ValueError("Uploaded file is empty.")
     if len(data) > max_bytes:
-        raise ValueError(f"Uploaded file exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB.")
+        raise ValueError(f"Uploaded file exceeds maximum allowed size of {format_byte_limit(max_bytes)}.")
 
     head_lower = data[:512].lstrip().lower()
     if b"<svg" in head_lower or b"<?xml" in head_lower or b"<html" in head_lower or b"<!doctype" in head_lower:
@@ -464,9 +486,76 @@ def get_session_user(request: Request) -> Optional[dict[str, Any]]:
     return user if isinstance(user, dict) else None
 
 
-def require_portal_user(request: Request) -> dict[str, Any]:
-    """Require authenticated session with signature-users or signature-admins role."""
+async def revalidate_session_user(request: Request) -> Optional[dict[str, Any]]:
+    """Revalidate session Authentik roles periodically or after webhook invalidation."""
     user = get_session_user(request)
+    if not user:
+        return None
+
+    settings = getattr(request.app.state, "settings", None)
+    ak_client = getattr(request.app.state, "authentik_client", None)
+    if settings is None or ak_client is None or not ak_client.is_configured:
+        return user
+
+    try:
+        email = normalize_email(str(user.get("email", "")))
+    except ValueError:
+        return user
+
+    now = time.time()
+    verified_at = float(user.get("roles_verified_at") or 0)
+    engine = getattr(request.app.state, "engine", None)
+    raw_epoch = get_cached_app_setting_fast(engine, "roles_invalidated_at")
+    if raw_epoch is None:
+        session_local = getattr(request.app.state, "session_local", None)
+        if session_local is not None:
+            def _load_epoch() -> str:
+                with session_local() as tmp_db:
+                    return get_app_settings(tmp_db).get("roles_invalidated_at", "0")
+
+            raw_epoch = await anyio.to_thread.run_sync(_load_epoch)
+    try:
+        persisted_global_epoch = float(raw_epoch or 0.0)
+    except (TypeError, ValueError):
+        persisted_global_epoch = 0.0
+
+    invalidated_at = ak_client.get_role_invalidated_at(email, persisted_global_epoch=persisted_global_epoch)
+    force_invalidated = invalidated_at > 0 and verified_at <= invalidated_at
+    revalidate_secs = float(settings.session_role_revalidate_seconds)
+    stale = revalidate_secs > 0 and (now - verified_at) >= revalidate_secs
+
+    if not force_invalidated and not stale:
+        return user
+
+    lookup = await ak_client.fetch_user(email, bypass_cache=True)
+    if lookup.status == "not_found":
+        request.session.pop("user", None)
+        return None
+
+    if lookup.status == "live" and isinstance(lookup.user_data, dict):
+        if lookup.user_data.get("is_active", True) is False:
+            request.session.pop("user", None)
+            return None
+        groups = lookup.user_data.get("groups")
+        updated = dict(user)
+        updated["roles_verified_at"] = now
+        if isinstance(groups, list):
+            updated["is_admin"] = settings.admin_group in groups
+            updated["is_user"] = settings.user_group in groups
+        request.session["user"] = updated
+        return updated
+
+    # Transient Authentik failure: allow short grace period unless explicitly invalidated by webhook,
+    # then fail closed on elevated global-admin role.
+    if force_invalidated or (now - verified_at) > float(settings.session_role_grace_seconds):
+        if user.get("is_admin"):
+            return {**user, "is_admin": False}
+    return user
+
+
+async def require_portal_user(request: Request) -> dict[str, Any]:
+    """Require authenticated session with signature-users or signature-admins role."""
+    user = await revalidate_session_user(request)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
     if not (user.get("is_admin") or user.get("is_user")):
@@ -474,9 +563,9 @@ def require_portal_user(request: Request) -> dict[str, Any]:
     return user
 
 
-def require_global_admin(request: Request) -> dict[str, Any]:
+async def require_global_admin(request: Request) -> dict[str, Any]:
     """Require authenticated session with Authentik global admin role."""
-    user = require_portal_user(request)
+    user = await require_portal_user(request)
     if not user.get("is_admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Global admins only")
     return user
@@ -651,25 +740,56 @@ def decrypt_app_secret(encoded: str, secret_key: str) -> str:
 
 
 class SlidingWindowRateLimiter:
-    """Lightweight thread-safe in-memory sliding-window rate limiter."""
+    """Bounded thread-safe in-memory sliding-window rate limiter with stale-key eviction."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_keys: int = 10_000) -> None:
         self._lock = threading.Lock()
-        self._events: dict[str, deque[float]] = {}
+        self._max_keys = max(1, int(max_keys))
+        self._events: dict[str, tuple[deque[float], float]] = {}
+        self._last_sweep = time.monotonic()
+
+    def _sweep_locked(self, now: float) -> None:
+        expired_keys: list[str] = []
+        for k, (dq, win_secs) in self._events.items():
+            cutoff = now - win_secs
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._events.pop(k, None)
+        self._last_sweep = now
 
     def check(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
         """Record an attempt if allowed; return (allowed, retry_after_seconds)."""
         now = time.monotonic()
-        cutoff = now - float(window_seconds)
+        win_secs = float(max(window_seconds, 1))
+        cutoff = now - win_secs
         with self._lock:
-            dq = self._events.get(key)
-            if dq is None:
-                dq = deque()
-                self._events[key] = dq
+            if (now - self._last_sweep) >= 60.0 and len(self._events) > 256:
+                self._sweep_locked(now)
+
+            entry = self._events.get(key)
+            if entry is None:
+                if len(self._events) >= self._max_keys:
+                    self._sweep_locked(now)
+                    while len(self._events) >= self._max_keys:
+                        oldest_key = min(
+                            self._events.keys(),
+                            key=lambda k: self._events[k][0][-1] if self._events[k][0] else 0.0,
+                        )
+                        self._events.pop(oldest_key, None)
+                dq: deque[float] = deque()
+                self._events[key] = (dq, win_secs)
+            else:
+                dq = entry[0]
+                if entry[1] != win_secs:
+                    self._events[key] = (dq, win_secs)
+
             while dq and dq[0] <= cutoff:
                 dq.popleft()
             if len(dq) >= limit:
-                retry_after = max(1, int(dq[0] + float(window_seconds) - now) + 1)
+                retry_after = max(1, int(dq[0] + win_secs - now) + 1)
                 return False, retry_after
             dq.append(now)
             return True, 0
@@ -677,3 +797,4 @@ class SlidingWindowRateLimiter:
     def reset(self) -> None:
         with self._lock:
             self._events.clear()
+            self._last_sweep = time.monotonic()

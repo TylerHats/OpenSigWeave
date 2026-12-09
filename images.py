@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from security import validate_image_bytes
+from security import format_byte_limit, validate_image_bytes
 
 # Guard against decompression bombs while keeping generous room for legitimate company logos.
 Image.MAX_IMAGE_PIXELS = 40_000_000
@@ -127,14 +127,15 @@ def process_uploaded_image(raw_bytes: bytes, max_bytes: int) -> ProcessedImage:
         img.close()
 
 
-def atomic_write_bytes(dest_path: Path, data: bytes) -> None:
-    """Atomically write bytes to destination path inside dest_path.parent."""
+def atomic_write_bytes(dest_path: Path, data: bytes, *, mode: int = 0o644) -> None:
+    """Atomically write bytes to destination path inside dest_path.parent with explicit file mode."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(dest_path.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, dest_path)
     except Exception:
         if tmp_path.exists():
@@ -201,17 +202,19 @@ def validate_edit_params(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def apply_image_edits(
+def render_image_edits(
     original_path: Path,
-    output_path: Path,
     ext: str,
     params: dict[str, Any],
-) -> tuple[int, int, int, dict[str, Any]]:
-    """Apply non-destructive crop/rotate/flip/resize from immutable original image onto active asset file."""
+) -> tuple[int, int, bytes, dict[str, Any]]:
+    """Render non-destructive crop/rotate/flip/resize from immutable original image into bytes."""
     clean_params = validate_edit_params(params)
     raw_bytes = original_path.read_bytes()
     img = _verify_and_open(raw_bytes)
     try:
+        n_frames = int(getattr(img, "n_frames", 1) or 1)
+        if bool(getattr(img, "is_animated", False) and n_frames > 1):
+            raise ValueError("Animated GIFs cannot be cropped or transformed without losing animation.")
         working = ImageOps.exif_transpose(img)
 
         rotate = clean_params["rotate"]
@@ -257,8 +260,19 @@ def apply_image_edits(
     finally:
         img.close()
 
+    return int(out_w), int(out_h), out_bytes, clean_params
+
+
+def apply_image_edits(
+    original_path: Path,
+    output_path: Path,
+    ext: str,
+    params: dict[str, Any],
+) -> tuple[int, int, int, dict[str, Any]]:
+    """Apply non-destructive crop/rotate/flip/resize from immutable original image onto active asset file."""
+    out_w, out_h, out_bytes, clean_params = render_image_edits(original_path, ext, params)
     atomic_write_bytes(output_path, out_bytes)
-    return int(out_w), int(out_h), len(out_bytes), clean_params
+    return out_w, out_h, len(out_bytes), clean_params
 
 
 def convert_branding_logo(raw_bytes: bytes, max_bytes: int) -> bytes:
@@ -266,6 +280,9 @@ def convert_branding_logo(raw_bytes: bytes, max_bytes: int) -> bytes:
     validate_image_bytes(raw_bytes, max_bytes)
     img = _verify_and_open(raw_bytes)
     try:
+        n_frames = int(getattr(img, "n_frames", 1) or 1)
+        if bool(getattr(img, "is_animated", False) and n_frames > 1):
+            raise ValueError("Animated GIFs cannot be cropped or transformed without losing animation.")
         working = ImageOps.exif_transpose(img)
         if max(working.size) > 1600:
             working = working.copy()
@@ -280,7 +297,7 @@ def convert_branding_favicon(raw_bytes: bytes, max_bytes: int) -> bytes:
     if not raw_bytes:
         raise ValueError("Uploaded file is empty.")
     if len(raw_bytes) > max_bytes:
-        raise ValueError(f"Uploaded file exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB.")
+        raise ValueError(f"Uploaded file exceeds maximum allowed size of {format_byte_limit(max_bytes)}.")
 
     head_lower = raw_bytes[:512].lstrip().lower()
     if b"<svg" in head_lower or b"<?xml" in head_lower or b"<html" in head_lower or b"<!doctype" in head_lower:
@@ -291,6 +308,9 @@ def convert_branding_favicon(raw_bytes: bytes, max_bytes: int) -> bytes:
 
     img = _verify_and_open(raw_bytes)
     try:
+        n_frames = int(getattr(img, "n_frames", 1) or 1)
+        if bool(getattr(img, "is_animated", False) and n_frames > 1):
+            raise ValueError("Animated GIFs cannot be cropped or transformed without losing animation.")
         working = ImageOps.exif_transpose(img).convert("RGBA")
         side = max(working.size)
         if working.size[0] != working.size[1]:

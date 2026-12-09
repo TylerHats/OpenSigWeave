@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -210,6 +211,17 @@ class UpdaterStatusCache:
     def __init__(self, ttl_seconds: int = 600) -> None:
         self._ttl = ttl_seconds
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0))
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
 
     def invalidate(self) -> None:
         self._cache.clear()
@@ -224,9 +236,11 @@ class UpdaterStatusCache:
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> dict[str, Any]:
         effective_channel = "stable" if settings.deploy_mode == "docker" else (channel if channel in {"stable", "alpha"} else "stable")
-        running_commit = get_running_commit(settings, repo_dir=repo_dir)
-        caps = read_updater_capabilities(settings)
-        exec_status = read_update_execution_status(settings)
+        running_commit, caps, exec_status = await asyncio.gather(
+            asyncio.to_thread(get_running_commit, settings, repo_dir),
+            asyncio.to_thread(read_updater_capabilities, settings),
+            asyncio.to_thread(read_update_execution_status, settings),
+        )
 
         now = time.monotonic()
         cached_entry = self._cache.get(effective_channel)
@@ -244,8 +258,7 @@ class UpdaterStatusCache:
         if settings.github_token:
             headers["Authorization"] = f"Bearer {settings.github_token}"
 
-        owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0))
+        client = http_client or self._get_client()
 
         result: dict[str, Any] = {
             "deploy_mode": settings.deploy_mode,
@@ -321,9 +334,6 @@ class UpdaterStatusCache:
         except Exception as exc:
             result["error"] = f"Failed to reach GitHub API: {exc.__class__.__name__}"
             return result
-        finally:
-            if owns_client:
-                await client.aclose()
 
 
 async def trigger_docker_update_webhook(

@@ -56,9 +56,98 @@
     }
     window.buildPreviewSrcdoc = buildPreviewSrcdoc;
 
+    function sanitizeHtmlForQuill(rawHtml) {
+        const html = String(rawHtml || "");
+        if (!html) return "";
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const blockedTags = new Set([
+            "script", "style", "iframe", "object", "embed", "svg", "math",
+            "form", "template", "noscript", "link", "meta", "base",
+            "input", "textarea", "select", "button",
+        ]);
+        const safeStyleProp = (prop, val) => {
+            const p = prop.trim().toLowerCase();
+            const v = val.trim();
+            if (!p || !v) return null;
+            if (p === "position" || p === "behavior" || p === "-moz-binding") return null;
+            if (v.includes("\\") || /(?:expression\s*\(|javascript\s*:|vbscript\s*:|data\s*:|url\s*\(|@import|behavior\s*:|-moz-binding\s*:)/i.test(v)) {
+                return null;
+            }
+            return `${p}: ${v}`;
+        };
+        const cleanNode = (node) => {
+            const children = Array.from(node.childNodes || []);
+            for (const child of children) {
+                if (child.nodeType === Node.COMMENT_NODE) {
+                    child.remove();
+                    continue;
+                }
+                if (child.nodeType !== Node.ELEMENT_NODE) continue;
+                const tag = child.tagName.toLowerCase();
+                if (blockedTags.has(tag)) {
+                    child.remove();
+                    continue;
+                }
+                for (const attr of Array.from(child.attributes)) {
+                    const name = attr.name.toLowerCase();
+                    const val = attr.value || "";
+                    if (
+                        name.startsWith("on")
+                        || name.startsWith("x-")
+                        || name.startsWith(":")
+                        || name.startsWith("@")
+                        || name === "srcdoc"
+                        || name === "formaction"
+                    ) {
+                        child.removeAttribute(attr.name);
+                        continue;
+                    }
+                    if (name === "href" || name === "src") {
+                        const trimmed = val.trim();
+                        const lower = trimmed.toLowerCase();
+                        const isTemplate = /^\{\{[\s\S]*\}\}$/.test(trimmed) || /^(?:mailto|tel):\{\{/.test(lower);
+                        const safeScheme = lower.startsWith("https://")
+                            || lower.startsWith("http://")
+                            || lower.startsWith("mailto:")
+                            || lower.startsWith("tel:")
+                            || trimmed.startsWith("/assets/");
+                        if (!safeScheme && !isTemplate) {
+                            child.removeAttribute(attr.name);
+                        }
+                    } else if (name === "style") {
+                        const kept = val
+                            .split(";")
+                            .map((decl) => {
+                                const idx = decl.indexOf(":");
+                                if (idx === -1) return null;
+                                return safeStyleProp(decl.slice(0, idx), decl.slice(idx + 1));
+                            })
+                            .filter(Boolean);
+                        if (kept.length > 0) child.setAttribute("style", kept.join("; "));
+                        else child.removeAttribute("style");
+                    }
+                }
+                cleanNode(child);
+            }
+        };
+        cleanNode(doc.body);
+        return doc.body.innerHTML;
+    }
+
+    function loadSafeHtmlIntoQuill(q, rawHtml) {
+        if (!q) return;
+        const safeHtml = sanitizeHtmlForQuill(rawHtml);
+        if (!safeHtml) {
+            q.setText("", "silent");
+            return;
+        }
+        const delta = q.clipboard.convert({ html: safeHtml });
+        q.setContents(delta, "silent");
+    }
+
     function getQuillHtml(q) {
         if (!q) return "";
-        const html = typeof q.getSemanticHTML === "function" ? q.getSemanticHTML() : q.root.innerHTML;
+        const html = typeof q.getSemanticHTML === "function" ? q.getSemanticHTML() : "";
         return html.replace(/\{\{[^<>{}]*\}\}/g, (tok) =>
             tok.replace(/(?:&nbsp;|&#0*160;|&#x0*a0;|\u00a0)/gi, " ")
         );
@@ -88,7 +177,7 @@
         if (rawEl) rawEl.value = html || "";
         const q = cfg.getQuill();
         if (q && !isRawLocked(cfg.rawId)) {
-            q.root.innerHTML = html || "";
+            loadSafeHtmlIntoQuill(q, html || "");
         }
         updateLockForTarget(target);
     }
@@ -145,7 +234,7 @@
         if (rawEl) {
             rawEl.addEventListener("input", function () {
                 if (!this.value.toLowerCase().includes("<table")) {
-                    q.root.innerHTML = this.value;
+                    loadSafeHtmlIntoQuill(q, this.value);
                 }
                 updateLockForTarget(target);
             });
@@ -183,7 +272,19 @@
         }
     });
 
-    window.appShell = function appShell() {
+    async function runTemplateLint(payload) {
+        const res = await apiFetch("/api/lint-template", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            return null;
+        }
+        return res.json();
+    }
+
+    function appShell() {
         return {
             tab: "personal",
             adminSubTab: "domains",
@@ -215,6 +316,21 @@
                 if (this.profileSource === "authentik") return "Authentik";
                 return "Unverified";
             },
+            get profileDisplayName() {
+                const full = `${this.profile.first_name || ""} ${this.profile.last_name || ""}`.trim();
+                return full || "Not Set";
+            },
+            get logoUrl() {
+                return this.branding.has_logo ? `/branding/logo.png?v=${this.branding.logo_version || 0}` : "";
+            },
+            get brandTitleStyle() {
+                return `color: ${this.branding.app_color || "#60a5fa"}`;
+            },
+            get profileBadgeClass() {
+                if (this.profileSource === "local") return "bg-amber-900/50 text-amber-200 border-amber-700/70";
+                if (this.profileSource === "authentik") return "bg-blue-900/50 text-blue-200 border-blue-700/70";
+                return "bg-gray-900 text-gray-300 border-gray-700";
+            },
             canEdit: Boolean(bootstrap.canEdit),
             lockReason: bootstrap.lockReason || "",
             canUploadPersonalAssets: Boolean(bootstrap.canUploadPersonalAssets),
@@ -229,10 +345,23 @@
             localProfileModalOpen: false,
             localProfileSaving: false,
             localProfileForm: { first_name: "", last_name: "", title: "", phone: "", custom_attributes: {} },
+            personalLintReport: null,
             defaultPreviewSrcdoc: buildPreviewSrcdoc(bootstrap.defaultTemplateHtml || "", false),
             defaultIncludesFooter: Boolean(bootstrap.defaultIncludesFooter),
 
+            syncDefaultPreviewIframe() {
+                const iframe = document.getElementById("default-preview-iframe");
+                if (iframe) {
+                    iframe.srcdoc = this.defaultPreviewSrcdoc;
+                }
+            },
+
+            formatVarToken(key) {
+                return formatVarToken(key);
+            },
+
             init() {
+                this.syncDefaultPreviewIframe();
                 window.addEventListener("signature-state-loaded", (e) => {
                     this.applySignatureState(e.detail);
                 });
@@ -290,6 +419,7 @@
                 if (data.default_template_html !== undefined) {
                     this.defaultPreviewSrcdoc = buildPreviewSrcdoc(data.default_template_html || "", false);
                     this.defaultIncludesFooter = Boolean(data.default_includes_footer);
+                    this.syncDefaultPreviewIframe();
                 }
                 if (userQuill) {
                     if (this.canEdit) userQuill.enable();
@@ -299,6 +429,7 @@
 
             async switchTargetEmail(nextEmail) {
                 if (!nextEmail) return;
+                this.personalLintReport = null;
                 const res = await apiFetch(`/api/my-signature?email=${encodeURIComponent(nextEmail)}`);
                 if (res.ok) {
                     const data = await res.json();
@@ -310,9 +441,56 @@
                 }
             },
 
-            async saveActiveUserSignature() {
+            openPersonalClearConfirm() {
+                this.$dispatch("open-confirm", { action: "clear-user", targetEmail: this.activeTargetEmail });
+            },
+
+            openPersonalImagePicker() {
+                this.$dispatch("open-image-picker", {
+                    target: "personal",
+                    domainName: this.activeTargetDomain,
+                    canUploadPersonal: this.canUploadPersonalAssets,
+                });
+            },
+
+            openPersonalPreview() {
+                const rawEl = document.getElementById("raw-html-editor");
+                this.$dispatch("open-preview", {
+                    mode: "personal",
+                    html: rawEl ? rawEl.value : "",
+                    targetEmail: this.activeTargetEmail,
+                });
+            },
+
+            dismissPersonalLint() {
+                this.personalLintReport = null;
+            },
+
+            async checkPersonalTemplateLint() {
+                const rawEl = document.getElementById("raw-html-editor");
+                const html = rawEl ? rawEl.value : "";
+                const report = await runTemplateLint({
+                    template_html: html,
+                    domain_name: this.activeTargetDomain || null,
+                });
+                this.personalLintReport = report;
+                if (report && report.ok) {
+                    notify("Template syntax and variable checks passed!");
+                }
+                return report;
+            },
+
+            async saveActiveUserSignature(forceSave = false) {
                 const rawEl = document.getElementById("raw-html-editor");
                 const finalHtml = rawEl ? rawEl.value : "";
+                if (!forceSave && (finalHtml.includes("{{") || finalHtml.includes("}}"))) {
+                    const report = await this.checkPersonalTemplateLint();
+                    if (report && (report.has_errors || report.has_warnings)) {
+                        notify("Template issues detected — review the notice below or click Save Anyway.", "error");
+                        return;
+                    }
+                }
+                this.personalLintReport = null;
                 const res = await apiFetch("/api/my-signature", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -328,6 +506,10 @@
                 } else {
                     notify(await readErrorDetail(res, "Failed to save signature."), "error");
                 }
+            },
+
+            async saveActiveUserSignatureForced() {
+                await this.saveActiveUserSignature(true);
             },
 
             get availableVariableTokens() {
@@ -459,10 +641,102 @@
                     this.localProfileSaving = false;
                 }
             },
+            openPersonalGuide() {
+                this.$dispatch("open-guide");
+            },
+            openPersonalSanitizer() {
+                this.$dispatch("open-sanitizer", "personal");
+            },
+            closeLocalProfileModal() {
+                this.localProfileModalOpen = false;
+            },
+            emailOptionLabel(item) {
+                return item.is_primary ? `${item.email} (Primary)` : `${item.email} (Delegated)`;
+            },
+            customAttrLabel(attr) {
+                return `${attr.label}:`;
+            },
+            customAttrInputLabel(attr) {
+                return `${attr.label} ({{ ${attr.key} }})`;
+            },
+            customAttrValue(key) {
+                return (this.localProfileForm.custom_attributes && this.localProfileForm.custom_attributes[key]) || "";
+            },
+            setCustomAttrValue(key, val) {
+                if (!this.localProfileForm.custom_attributes) {
+                    this.localProfileForm.custom_attributes = {};
+                }
+                this.localProfileForm.custom_attributes[key] = val;
+            },
+            selectPersonalTab() {
+                this.switchTab("personal");
+            },
+            selectAdminTab() {
+                this.switchTab("admin");
+            },
         };
-    };
+    }
 
-    window.personalAssetsPanel = function personalAssetsPanel() {
+    function toastManager() {
+        return {
+            toasts: [],
+            pushToast(detail) {
+                const item = {
+                    id: Date.now() + Math.random(),
+                    msg: (detail && detail.msg) || "",
+                    type: (detail && detail.type) || "success",
+                };
+                this.toasts.push(item);
+                setTimeout(() => {
+                    this.toasts.shift();
+                }, 3200);
+            },
+        };
+    }
+
+    function rawHtmlToggle() {
+        return {
+            showHtml: false,
+            toggle() {
+                this.showHtml = !this.showHtml;
+            },
+        };
+    }
+
+    function editorGuideModal() {
+        return {
+            show: false,
+            open() {
+                this.show = true;
+            },
+            close() {
+                this.show = false;
+            },
+        };
+    }
+
+    function addDomainModal() {
+        return {
+            show: false,
+            domainName: "",
+            open() {
+                this.show = true;
+                this.domainName = "";
+                setTimeout(() => {
+                    if (this.$refs.domainInput) this.$refs.domainInput.focus();
+                }, 100);
+            },
+            close() {
+                this.show = false;
+            },
+            submit() {
+                this.$dispatch("submit-new-domain", this.domainName);
+                this.show = false;
+            },
+        };
+    }
+
+    function personalAssetsPanel() {
         return {
             personalAssets: [],
             quotaLimits: { max_file_bytes: 1048576, max_count_per_user: 0, max_user_total_bytes: 10485760 },
@@ -479,6 +753,27 @@
                     ? `${this.personalUsage.count}/${this.quotaLimits.max_count_per_user} files • `
                     : `${this.personalUsage.count} files • `;
                 return `${countPart}${formatBytes(this.personalUsage.used_bytes)} / ${formatBytes(this.quotaLimits.max_user_total_bytes)}`;
+            },
+            get uploadTitle() {
+                return this.canUpload
+                    ? "Upload a personal signature image"
+                    : "Uploads locked while all accessible signatures prohibit custom edits";
+            },
+            assetMetaText(asset) {
+                const dims = asset.width && asset.height ? `${asset.width}×${asset.height} • ` : "";
+                return `${dims}${Math.round(asset.size_bytes / 1024)} KB`;
+            },
+            triggerUploadPicker() {
+                if (this.$refs.personalFileInput) this.$refs.personalFileInput.click();
+            },
+            insertAsset(asset) {
+                this.$dispatch("insert-asset-to-personal", asset);
+            },
+            openEditor(asset) {
+                this.$dispatch("open-image-editor", asset);
+            },
+            confirmDeleteAsset(asset) {
+                this.$dispatch("open-confirm", { action: "delete-asset", targetId: asset.id, label: asset.original_name });
             },
             async load(targetEmail = null) {
                 const activeEmail = targetEmail || bootstrap.activeTargetEmail || bootstrap.userEmail || "";
@@ -522,7 +817,7 @@
         };
     };
 
-    window.domainManager = function domainManager() {
+    function domainManager() {
         return {
             domains: [],
             async fetchDomains() {
@@ -533,10 +828,22 @@
                     notify("Failed to load domains.", "error");
                 }
             },
+            openAddDomain() {
+                this.$dispatch("open-add-domain");
+            },
+            toggleDomainStatus(domain) {
+                this.$dispatch("open-confirm", { domain, action: "toggle" });
+            },
+            openDomainSettings(domain) {
+                this.$dispatch("open-domain-settings", domain);
+            },
+            deleteDomainConfirm(domain) {
+                this.$dispatch("open-confirm", { domain, action: "delete" });
+            },
         };
-    };
+    }
 
-    window.domainSettingsModal = function domainSettingsModal() {
+    function domainSettingsModal() {
         return {
             show: false,
             domain: null,
@@ -544,6 +851,7 @@
             injectOnReplies: false,
             trimWhitespace: true,
             stripDeviceSignatures: false,
+            embedInlineImages: false,
             footerEnabled: false,
             customAttributes: [],
             modalTab: "settings",
@@ -553,6 +861,22 @@
             editingUserEmail: "",
             editingUserDisabled: false,
             editingUserSetByAdmin: true,
+            domainLintReport: null,
+            overrideLintReport: null,
+            get currentDomainName() {
+                return this.domain ? this.domain.domain_name : "";
+            },
+            get newOverridePlaceholder() {
+                return `user@${this.domain ? this.domain.domain_name : "domain.com"}`;
+            },
+            close() {
+                this.show = false;
+            },
+            switchModalTab(tabName) {
+                this.modalTab = tabName;
+                if (tabName === "users") this.fetchOverrides();
+                else if (tabName === "revisions") this.fetchRevisions();
+            },
             open(domainData) {
                 this.show = true;
                 this.domain = domainData;
@@ -560,11 +884,14 @@
                 this.injectOnReplies = Boolean(domainData.inject_on_replies);
                 this.trimWhitespace = Boolean(domainData.trim_whitespace);
                 this.stripDeviceSignatures = Boolean(domainData.strip_device_signatures);
+                this.embedInlineImages = Boolean(domainData.embed_inline_images);
                 this.footerEnabled = Boolean(domainData.footer_enabled);
                 this.customAttributes = (domainData.custom_attributes || []).map((c) => ({ ...c }));
                 this.modalTab = "settings";
                 this.editingUserEmail = "";
                 this.revisions = [];
+                this.domainLintReport = null;
+                this.overrideLintReport = null;
 
                 setTimeout(() => {
                     setEditorContent("domain", domainData.template_html || "");
@@ -585,6 +912,7 @@
                 if (this.domain && updatedDomain && this.domain.id === updatedDomain.id) {
                     this.domain = updatedDomain;
                     this.footerEnabled = Boolean(updatedDomain.footer_enabled);
+                    this.embedInlineImages = Boolean(updatedDomain.embed_inline_images);
                     this.customAttributes = (updatedDomain.custom_attributes || []).map((c) => ({ ...c }));
                     setEditorContent("domain", updatedDomain.template_html || "");
                     setEditorContent("footer", updatedDomain.footer_html || "");
@@ -597,16 +925,117 @@
             removeCustomAttribute(idx) {
                 this.customAttributes.splice(idx, 1);
             },
-            async saveDomainSettings() {
+            openGuide() {
+                this.$dispatch("open-guide");
+            },
+            openDomainImagePicker() {
+                this.$dispatch("open-image-picker", {
+                    target: "domain",
+                    context: "admin",
+                    domainName: this.domain ? this.domain.domain_name : "",
+                });
+            },
+            openDomainSanitizer() {
+                this.$dispatch("open-sanitizer", "domain");
+            },
+            openDomainPreview() {
+                const tplEl = document.getElementById("domain-raw-html-editor");
+                const ftrEl = document.getElementById("footer-raw-html-editor");
+                this.$dispatch("open-preview", {
+                    mode: "domain",
+                    html: tplEl ? tplEl.value : "",
+                    footerEnabled: this.footerEnabled,
+                    footerHtml: ftrEl ? ftrEl.value : "",
+                    domainName: this.domain ? this.domain.domain_name : "",
+                    customAttributes: this.customAttributes.filter((c) => c.key.trim() || c.authentik_attr.trim()),
+                });
+            },
+            openFooterImagePicker() {
+                this.$dispatch("open-image-picker", {
+                    target: "footer",
+                    context: "admin",
+                    domainName: this.domain ? this.domain.domain_name : "",
+                });
+            },
+            openFooterSanitizer() {
+                this.$dispatch("open-sanitizer", "footer");
+            },
+            openFooterPreview() {
+                const tplEl = document.getElementById("domain-raw-html-editor");
+                const ftrEl = document.getElementById("footer-raw-html-editor");
+                this.$dispatch("open-preview", {
+                    mode: "footer",
+                    html: tplEl ? tplEl.value : "",
+                    footerHtml: ftrEl ? ftrEl.value : "",
+                    domainName: this.domain ? this.domain.domain_name : "",
+                    customAttributes: this.customAttributes.filter((c) => c.key.trim() || c.authentik_attr.trim()),
+                });
+            },
+            openAdminImagePicker() {
+                this.$dispatch("open-image-picker", {
+                    target: "admin",
+                    context: "admin",
+                    domainName: this.domain ? this.domain.domain_name : "",
+                });
+            },
+            openAdminSanitizer() {
+                this.$dispatch("open-sanitizer", "admin");
+            },
+            openAdminUserPreview() {
+                const rawEl = document.getElementById("admin-raw-html-editor");
+                this.$dispatch("open-preview", {
+                    mode: "admin_user",
+                    html: rawEl ? rawEl.value : "",
+                    targetEmail: this.editingUserEmail,
+                    domainName: this.domain ? this.domain.domain_name : "",
+                    isDisabled: this.editingUserDisabled,
+                });
+            },
+            dismissDomainLint() {
+                this.domainLintReport = null;
+            },
+            dismissOverrideLint() {
+                this.overrideLintReport = null;
+            },
+            async checkDomainTemplateLint() {
+                const tplEl = document.getElementById("domain-raw-html-editor");
+                const ftrEl = document.getElementById("footer-raw-html-editor");
+                const report = await runTemplateLint({
+                    template_html: tplEl ? tplEl.value : "",
+                    footer_html: ftrEl ? ftrEl.value : "",
+                    footer_enabled: this.footerEnabled,
+                    domain_name: this.domain ? this.domain.domain_name : null,
+                    custom_attributes: this.customAttributes.filter((c) => c.key.trim() || c.authentik_attr.trim()),
+                });
+                this.domainLintReport = report;
+                if (report && report.ok) {
+                    notify("Template syntax and attribute checks passed!");
+                }
+                return report;
+            },
+            async saveDomainSettings(forceSave = false) {
+                const tplEl = document.getElementById("domain-raw-html-editor");
+                const ftrEl = document.getElementById("footer-raw-html-editor");
+                const tplHtml = tplEl ? tplEl.value : "";
+                const ftrHtml = ftrEl ? ftrEl.value : "";
+                if (!forceSave && (tplHtml.includes("{{") || tplHtml.includes("}}") || (this.footerEnabled && (ftrHtml.includes("{{") || ftrHtml.includes("}}"))))) {
+                    const report = await this.checkDomainTemplateLint();
+                    if (report && (report.has_errors || report.has_warnings)) {
+                        notify("Template issues detected — review the notice below or click Save Anyway.", "error");
+                        return;
+                    }
+                }
+                this.domainLintReport = null;
                 const payload = {
                     is_active: this.domain.is_active,
                     allow_overrides: this.allowOverrides,
                     inject_on_replies: this.injectOnReplies,
                     trim_whitespace: this.trimWhitespace,
                     strip_device_signatures: this.stripDeviceSignatures,
-                    template_html: document.getElementById("domain-raw-html-editor").value,
+                    embed_inline_images: this.embedInlineImages,
+                    template_html: tplHtml,
                     footer_enabled: this.footerEnabled,
-                    footer_html: document.getElementById("footer-raw-html-editor").value,
+                    footer_html: ftrHtml,
                     custom_attributes: this.customAttributes.filter((c) => c.key.trim() || c.authentik_attr.trim()),
                 };
                 const res = await apiFetch(`/domains/${this.domain.id}`, {
@@ -622,6 +1051,9 @@
                     notify(await readErrorDetail(res, "Failed to save domain settings."), "error");
                 }
             },
+            async saveDomainSettingsForced() {
+                await this.saveDomainSettings(true);
+            },
             async fetchOverrides() {
                 if (!this.domain) return;
                 const res = await apiFetch(`/api/admin/overrides/${encodeURIComponent(this.domain.domain_name)}`);
@@ -636,6 +1068,37 @@
                     this.revisions = await res.json();
                 }
             },
+            loadNewAdminOverride() {
+                this.loadAdminEditor(this.newOverrideEmail);
+            },
+            editOverrideRow(ov) {
+                this.loadAdminEditor(ov.user_email, ov.html_content, ov.is_disabled, ov.set_by_admin);
+            },
+            clearOverrideRow(ov) {
+                this.$dispatch("open-confirm", { action: "clear-admin", targetId: ov.id });
+            },
+            cancelAdminOverride() {
+                this.editingUserEmail = "";
+                this.overrideLintReport = null;
+            },
+            previewRevision(rev) {
+                this.$dispatch("open-preview", {
+                    mode: "domain",
+                    html: rev.template_html,
+                    footerEnabled: rev.footer_enabled,
+                    footerHtml: rev.footer_html,
+                    domainName: this.domain ? this.domain.domain_name : "",
+                    customAttributes: rev.custom_attributes,
+                });
+            },
+            restoreRevisionConfirm(rev) {
+                this.$dispatch("open-confirm", {
+                    action: "restore-revision",
+                    domain: this.domain,
+                    targetId: rev.id,
+                    label: rev.created_at,
+                });
+            },
             loadAdminEditor(email, directHtml = null, isDisabled = false, setByAdmin = true) {
                 const cleanedEmail = (email || "").trim().toLowerCase();
                 if (!cleanedEmail || !cleanedEmail.includes("@")) {
@@ -647,6 +1110,7 @@
                     return;
                 }
                 this.editingUserEmail = cleanedEmail;
+                this.overrideLintReport = null;
                 if (directHtml !== null) {
                     setEditorContent("admin", directHtml);
                     this.editingUserDisabled = Boolean(isDisabled);
@@ -658,8 +1122,22 @@
                     this.editingUserSetByAdmin = existing ? Boolean(existing.set_by_admin) : true;
                 }
             },
-            async saveAdminOverride() {
-                const finalHtml = document.getElementById("admin-raw-html-editor").value;
+            async saveAdminOverride(forceSave = false) {
+                const rawEl = document.getElementById("admin-raw-html-editor");
+                const finalHtml = rawEl ? rawEl.value : "";
+                if (!forceSave && !this.editingUserDisabled && finalHtml.includes("{{")) {
+                    const report = await runTemplateLint({
+                        template_html: finalHtml,
+                        domain_name: this.domain ? this.domain.domain_name : null,
+                        custom_attributes: this.customAttributes.filter((c) => c.key.trim() || c.authentik_attr.trim()),
+                    });
+                    if (report && (report.has_errors || report.has_warnings)) {
+                        this.overrideLintReport = report;
+                        notify("Override template issues detected — review below or click Save Anyway.", "error");
+                        return;
+                    }
+                }
+                this.overrideLintReport = null;
                 const res = await apiFetch("/api/admin/overrides", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -679,21 +1157,27 @@
                     notify(await readErrorDetail(res, "Failed to save user override."), "error");
                 }
             },
+            async saveAdminOverrideForced() {
+                await this.saveAdminOverride(true);
+            },
         };
-    };
+    }
 
-    window.sanitizerModal = function sanitizerModal() {
+    function sanitizerModal() {
         return {
             show: false,
             rawInput: "",
             targetEditor: "",
             loading: false,
-            open(target, inputRef) {
+            close() {
+                this.show = false;
+            },
+            open(target) {
                 this.show = true;
                 this.targetEditor = target;
                 this.rawInput = "";
                 setTimeout(() => {
-                    if (inputRef) inputRef.focus();
+                    if (this.$refs.sanitizerInput) this.$refs.sanitizerInput.focus();
                 }, 80);
             },
             async submit() {
@@ -718,9 +1202,9 @@
                 }
             },
         };
-    };
+    }
 
-    window.previewModal = function previewModal() {
+    function previewModal() {
         return {
             show: false,
             loading: false,
@@ -734,6 +1218,69 @@
             isDisabled: false,
             get iframeSrcdoc() {
                 return buildPreviewSrcdoc(this.previewHtml || "<p style='color:#6b7280'>(Empty signature)</p>", this.darkBg);
+            },
+            get footerNoteText() {
+                return this.footerOnly
+                    ? "Note: Showing the domain-wide footer only (managed by your administrator)."
+                    : "Note: The footer below the signature is a domain-wide setting managed by your administrator.";
+            },
+            get darkBgLabel() {
+                return this.darkBg ? "Light Bg" : "Dark Bg";
+            },
+            get widthToggleLabel() {
+                return this.mobileWidth ? "Desktop Width" : "Mobile (360px)";
+            },
+            get hasInlineCidEmbedded() {
+                return Boolean(this.result && Number(this.result.inline_images_count || 0) > 0);
+            },
+            get inlineCidBadgeLabel() {
+                const cnt = Number((this.result && this.result.inline_images_count) || 0);
+                return `Inline CID: ${cnt} ${cnt === 1 ? "image" : "images"}`;
+            },
+            get skippedCidItems() {
+                if (!this.result || !Array.isArray(this.result.skipped_cid_images)) return [];
+                return this.result.skipped_cid_images;
+            },
+            get hasSkippedCidImages() {
+                return this.skippedCidItems.length > 0;
+            },
+            skippedCidReasonText(item) {
+                if (!item) return "";
+                const kb = item.size_bytes ? ` (${Math.max(1, Math.round(Number(item.size_bytes) / 1024))} KB)` : "";
+                if (item.reason === "exceeds_per_image_limit") {
+                    return `${item.filename}${kb}: exceeds 512 KB per-image CID limit (kept as hosted URL)`;
+                }
+                if (item.reason === "exceeds_total_limit") {
+                    return `${item.filename}${kb}: exceeds 1 MB total CID limit (kept as hosted URL)`;
+                }
+                if (item.reason === "missing") {
+                    return `${item.filename}: file missing on disk`;
+                }
+                return `${item.filename}${kb}: skipped (${item.reason || "error"})`;
+            },
+            syncIframe() {
+                const iframe = document.getElementById("live-preview-iframe");
+                if (iframe) {
+                    iframe.srcdoc = this.iframeSrcdoc;
+                    iframe.style.width = this.mobileWidth ? "360px" : "100%";
+                }
+            },
+            close() {
+                this.show = false;
+            },
+            setHtmlMode() {
+                this.viewMode = "html";
+            },
+            setTextMode() {
+                this.viewMode = "text";
+            },
+            toggleDarkBg() {
+                this.darkBg = !this.darkBg;
+                this.syncIframe();
+            },
+            toggleMobileWidth() {
+                this.mobileWidth = !this.mobileWidth;
+                this.syncIframe();
             },
             async open(detail) {
                 this.show = true;
@@ -761,6 +1308,7 @@
                         this.includesFooter = Boolean(data.includes_footer);
                         this.footerOnly = Boolean(data.footer_only);
                         this.isDisabled = Boolean(data.is_disabled);
+                        setTimeout(() => this.syncIframe(), 0);
                     } else {
                         notify(await readErrorDetail(res, "Failed to render preview."), "error");
                         this.show = false;
@@ -770,9 +1318,9 @@
                 }
             },
         };
-    };
+    }
 
-    window.imagePickerModal = function imagePickerModal() {
+    function imagePickerModal() {
         return {
             show: false,
             target: "personal",
@@ -782,6 +1330,29 @@
             uploading: false,
             assets: [],
             externalUrl: "",
+            close() {
+                this.show = false;
+            },
+            onAssetsUpdated() {
+                if (this.show) this.fetchPickerAssets();
+            },
+            triggerPersonalUpload() {
+                if (this.$refs.pickerFileInput) this.$refs.pickerFileInput.click();
+            },
+            assetScopeBadge(asset) {
+                if (asset.scope === "personal") return "Personal";
+                if (asset.scope === "domain") return asset.can_edit ? "Domain" : "Domain (RO)";
+                return asset.can_edit ? "Global" : "Global (RO)";
+            },
+            openAssetEditor(asset) {
+                this.$dispatch("open-image-editor", asset);
+            },
+            insertAsset(asset) {
+                this.insertUrl(asset.public_url, asset.original_name);
+            },
+            insertExternal() {
+                this.insertUrl(this.externalUrl, "Image");
+            },
             async open(detail) {
                 if (typeof detail === "string") {
                     this.target = detail;
@@ -838,7 +1409,7 @@
         };
     };
 
-    window.dryRunPanel = function dryRunPanel() {
+    function dryRunPanel() {
         return {
             email: "",
             isReply: false,
@@ -853,6 +1424,85 @@
                     ? this.result.html
                     : '<p style="color:#6b7280">(No signature injected)</p>';
                 return buildPreviewSrcdoc(html, this.darkBg);
+            },
+            get resolvedVariableEntries() {
+                if (!this.result || !this.result.resolved_variables) return [];
+                return Object.entries(this.result.resolved_variables).map(([key, val]) => ({
+                    key,
+                    value: val || "(empty)",
+                }));
+            },
+            get statusBadgeLabel() {
+                return this.result && this.result.would_inject ? "Would Inject" : "Skipped";
+            },
+            get sourceBadgeLabel() {
+                return `Source: ${(this.result && this.result.effective_source) || ""}`;
+            },
+            get profileBadgeLabel() {
+                return `Profile: ${(this.result && this.result.profile_source) || "authentik"}`;
+            },
+            get authentikBadgeLabel() {
+                return `Authentik: ${(this.result && this.result.authentik_status) || ""}`;
+            },
+            get footerNoteLabel() {
+                return this.result && this.result.footer_only
+                    ? "Note: Domain-wide footer shown standalone (no main signature set)."
+                    : "Note: Footer below is a domain-wide setting.";
+            },
+            get darkBgLabel() {
+                return this.darkBg ? "Light Bg" : "Dark Bg";
+            },
+            get widthToggleLabel() {
+                return this.mobileWidth ? "Desktop Width" : "Mobile (360px)";
+            },
+            get hasInlineCidEmbedded() {
+                return Boolean(this.result && Number(this.result.inline_images_count || 0) > 0);
+            },
+            get inlineCidBadgeLabel() {
+                const cnt = Number((this.result && this.result.inline_images_count) || 0);
+                return `Inline CID: ${cnt} ${cnt === 1 ? "image" : "images"}`;
+            },
+            get skippedCidItems() {
+                if (!this.result || !Array.isArray(this.result.skipped_cid_images)) return [];
+                return this.result.skipped_cid_images;
+            },
+            get hasSkippedCidImages() {
+                return this.skippedCidItems.length > 0;
+            },
+            skippedCidReasonText(item) {
+                if (!item) return "";
+                const kb = item.size_bytes ? ` (${Math.max(1, Math.round(Number(item.size_bytes) / 1024))} KB)` : "";
+                if (item.reason === "exceeds_per_image_limit") {
+                    return `${item.filename}${kb}: exceeds 512 KB per-image CID limit (kept as hosted URL)`;
+                }
+                if (item.reason === "exceeds_total_limit") {
+                    return `${item.filename}${kb}: exceeds 1 MB total CID limit (kept as hosted URL)`;
+                }
+                if (item.reason === "missing") {
+                    return `${item.filename}: file missing on disk`;
+                }
+                return `${item.filename}${kb}: skipped (${item.reason || "error"})`;
+            },
+            syncIframe() {
+                const iframe = document.getElementById("dry-run-preview-iframe");
+                if (iframe) {
+                    iframe.srcdoc = this.previewSrcdoc;
+                    iframe.style.width = this.mobileWidth ? "360px" : "100%";
+                }
+            },
+            setHtmlMode() {
+                this.viewMode = "html";
+            },
+            setTextMode() {
+                this.viewMode = "text";
+            },
+            toggleDarkBg() {
+                this.darkBg = !this.darkBg;
+                this.syncIframe();
+            },
+            toggleMobileWidth() {
+                this.mobileWidth = !this.mobileWidth;
+                this.syncIframe();
             },
             async run() {
                 if (!this.email.trim()) {
@@ -872,6 +1522,7 @@
                     });
                     if (res.ok) {
                         this.result = await res.json();
+                        setTimeout(() => this.syncIframe(), 0);
                     } else {
                         notify(await readErrorDetail(res, "Dry-run lookup failed."), "error");
                     }
@@ -880,9 +1531,9 @@
                 }
             },
         };
-    };
+    }
 
-    window.assetsPanel = function assetsPanel() {
+    function assetsPanel() {
         return {
             isGlobalAdmin: Boolean(bootstrap.isGlobalAdmin),
             domains: [],
@@ -1014,6 +1665,78 @@
                 return `${(val / (1024 * 1024)).toFixed(2)} MB`;
             },
 
+            domainOptionValue(d) {
+                return `domain:${d.id}`;
+            },
+            domainOptionLabel(d) {
+                return `Domain: ${d.domain_name}`;
+            },
+            domainIdStr(d) {
+                return String(d.id);
+            },
+            triggerUploadPicker() {
+                if (this.$refs.assetFileInput) this.$refs.assetFileInput.click();
+            },
+            get domainQuotaUsedLabel() {
+                if (!this.domainQuotaInfo) return "";
+                return `${this.formatBytes(this.domainQuotaInfo.used_bytes)} / ${this.formatBytes(this.quotaLimits.max_domain_total_bytes)}`;
+            },
+            get domainQuotaMaxFileLabel() {
+                return `Max file size: ${this.formatBytes(this.quotaLimits.max_file_bytes)} (Global Admin assets exempt)`;
+            },
+            get orphanSummaryText() {
+                return `${this.orphans.length} unreferenced asset(s) (${this.formatBytes(this.orphanReclaimableBytes)} reclaimable)`;
+            },
+            get deleteOrphansButtonLabel() {
+                return this.cleaningOrphans ? "Cleaning..." : `Delete Selected (${this.selectedOrphanIds.length})`;
+            },
+            orphanSubtitle(orp) {
+                const dom = orp.domain_name ? ` · ${orp.domain_name}` : "";
+                const owner = orp.owner_email ? ` · ${orp.owner_email}` : "";
+                return `${orp.scope || "personal"}${dom}${owner}`;
+            },
+            orphanTotalBytes(orp) {
+                return this.formatBytes((orp.size_bytes || 0) + (orp.original_size_bytes || 0));
+            },
+            assetSpecsText(asset) {
+                const dims = asset.width && asset.height ? `${asset.width}×${asset.height} px • ` : "";
+                return `${dims}${Math.round(asset.size_bytes / 1024)} KB • ${asset.content_type}`;
+            },
+            assetScopeText(asset) {
+                if (asset.scope === "global") {
+                    return asset.all_domains ? "Global (All Domains)" : `Global (${asset.assigned_domains.length} domains)`;
+                }
+                if (asset.scope === "domain") {
+                    return `Domain: ${asset.domain_name || "Unknown"}`;
+                }
+                return `Personal: ${asset.owner_email}`;
+            },
+            copyAssetUrl(asset) {
+                this.copyText(asset.public_url, "Copied image URL!");
+            },
+            copyAssetImgTag(asset) {
+                const safeAlt = String(asset.original_name || "").replace(/"/g, "");
+                this.copyText(`<img src="${asset.public_url}" alt="${safeAlt}">`, "Copied <img> tag!");
+            },
+            openAssetEditor(asset) {
+                this.$dispatch("open-image-editor", asset);
+            },
+            openAssetMeta(asset) {
+                this.$dispatch("open-asset-meta", { asset, domains: this.domains });
+            },
+            confirmDeleteAsset(asset) {
+                this.$dispatch("open-confirm", { action: "delete-asset", targetId: asset.id, label: asset.original_name });
+            },
+            selectAllOrphans() {
+                this.toggleAllOrphans(true);
+            },
+            clearSelectedOrphans() {
+                this.toggleAllOrphans(false);
+            },
+            closeOrphansModal() {
+                this.showOrphansModal = false;
+            },
+
             async openOrphansModal() {
                 this.showOrphansModal = true;
                 this.loadingOrphans = true;
@@ -1062,7 +1785,7 @@
         };
     };
 
-    window.assetMetaModal = function assetMetaModal() {
+    function assetMetaModal() {
         return {
             show: false,
             saving: false,
@@ -1075,6 +1798,9 @@
             allDomains: true,
             assignedDomainIds: [],
             domains: [],
+            close() {
+                this.show = false;
+            },
             open(detail) {
                 const a = detail.asset;
                 this.assetId = a.id;
@@ -1118,7 +1844,7 @@
         };
     };
 
-    window.imageEditorModal = function imageEditorModal() {
+    function imageEditorModal() {
         return {
             show: false,
             loading: false,
@@ -1147,14 +1873,42 @@
             lockAspect: true,
             canvasBgMode: "checker-dark",
 
+            get headerSubtitle() {
+                if (!this.asset) return "";
+                return `${this.asset.original_name} • Original: ${this.asset.orig_width}×${this.asset.orig_height} px`;
+            },
             get cropBoxStyle() {
                 return `left: ${(this.normX * 100).toFixed(3)}%; top: ${(this.normY * 100).toFixed(3)}%; width: ${(this.normW * 100).toFixed(3)}%; height: ${(this.normH * 100).toFixed(3)}%;`;
             },
-
             get cropReadout() {
                 const px = this.computePixelCrop();
                 return `Crop: ${px.w}×${px.h} px (x=${px.x}, y=${px.y}) inside ${this.transW}×${this.transH}`;
             },
+            rotateLeft() { this.rotateStep(-90); },
+            rotateRight() { this.rotateStep(90); },
+            flipHorizontal() { this.toggleFlip("h"); },
+            flipVertical() { this.toggleFlip("v"); },
+            setAspectFree() { this.setAspectPreset(null); },
+            setAspect1to1() { this.setAspectPreset(1); },
+            setAspect16to9() { this.setAspectPreset(16 / 9); },
+            setAspect4to3() { this.setAspectPreset(4 / 3); },
+            setAspect3to1() { this.setAspectPreset(3); },
+            get isAspect16to9() { return this.aspectPreset !== null && Math.abs(this.aspectPreset - (16 / 9)) < 0.01; },
+            get isAspect4to3() { return this.aspectPreset !== null && Math.abs(this.aspectPreset - (4 / 3)) < 0.01; },
+            onResizeWInput() { this.onResizeInput("w"); },
+            onResizeHInput() { this.onResizeInput("h"); },
+            applyWidth120() { this.applyWidthPreset(120); },
+            applyWidth180() { this.applyWidthPreset(180); },
+            applyWidth240() { this.applyWidthPreset(240); },
+            applyWidth320() { this.applyWidthPreset(320); },
+            setBgCheckerDark() { this.canvasBgMode = "checker-dark"; },
+            setBgCheckerLight() { this.canvasBgMode = "checker-light"; },
+            setBgSolid() { this.canvasBgMode = "solid"; },
+            startDragMove(e) { this.startDrag("move", e); },
+            startDragNW(e) { this.startDrag("nw", e); },
+            startDragNE(e) { this.startDrag("ne", e); },
+            startDragSW(e) { this.startDrag("sw", e); },
+            startDragSE(e) { this.startDrag("se", e); },
 
             async open(asset) {
                 this.close();
@@ -1436,7 +2190,7 @@
         };
     };
 
-    window.auditPanel = function auditPanel() {
+    function auditPanel() {
         return {
             logs: [],
             filterQ: "",
@@ -1444,6 +2198,15 @@
             filterActor: "",
             filterDomain: "",
             filterLimit: "100",
+            get csvExportUrl() {
+                return this.exportUrl("csv");
+            },
+            get jsonExportUrl() {
+                return this.exportUrl("json");
+            },
+            formatDetails(details) {
+                return JSON.stringify(details);
+            },
 
             buildAuditParams() {
                 const p = new URLSearchParams();
@@ -1482,7 +2245,7 @@
         };
     };
 
-    window.accessControlPanel = function accessControlPanel() {
+    function accessControlPanel() {
         return {
             users: [],
             availableDomains: [],
@@ -1496,6 +2259,30 @@
             saving: false,
             checkingEmail: false,
             emailCheck: null,
+
+            closeModal() {
+                this.modalOpen = false;
+            },
+            openNewModal() {
+                this.openModal(null);
+            },
+            onEmailBlur() {
+                this.checkEmail(this.formEmail);
+            },
+            checkCurrentEmail() {
+                this.checkEmail(this.formEmail);
+            },
+            confirmDeleteUser(entry) {
+                this.$dispatch("open-confirm", { action: "delete-access-user", targetId: entry.id, label: entry.email });
+            },
+            entryStatusWarningText(entry) {
+                return (entry.authentik_status && entry.authentik_status.warning) || "Not in Authentik group";
+            },
+            entryEditTitle(entry) {
+                return entry.authentik_status && entry.authentik_status.disabled_by_admin_group
+                    ? "Global Admin group members cannot have delegated entries edited"
+                    : "Edit access";
+            },
 
             async loadAll() {
                 const [usersRes, domRes] = await Promise.all([
@@ -1596,7 +2383,7 @@
         };
     };
 
-    window.brandingSettingsPanel = function brandingSettingsPanel() {
+    function brandingSettingsPanel() {
         return {
             brandingState: { has_logo: false, has_favicon: false, app_name: "OpenSigWeave", app_color: "#60a5fa", writable: true, branding_dir: "" },
             appNameInput: "OpenSigWeave",
@@ -1606,14 +2393,74 @@
                 plus_address_handling_enabled: false,
                 plus_address_fallback_override: true,
                 plus_address_preserve_tag_in_email_var: false,
+                authentik_token_source: "none",
+                authentik_webhook_source: "none",
+                authentik_webhook_configured: false,
             },
-            quotaForm: { maxFileMb: 1, maxUserCount: 0, maxUserTotalMb: 10, maxDomainTotalMb: 50 },
+            quotaForm: { maxFileMb: 1, maxUserCount: 0, maxUserTotalMb: 10, maxDomainTotalMb: 50, auditLogRetentionDays: 0 },
             savingText: false,
             savingSys: false,
             authentikTokenInput: "",
             savingToken: false,
+            authentikWebhookSecretInput: "",
+            savingWebhookSecret: false,
             testingAuthentik: false,
             authentikTestResult: null,
+
+            get logoPreviewUrl() {
+                return this.brandingState.has_logo ? `/branding/logo.png?v=${this.brandingState.logo_version || 0}` : "";
+            },
+            get faviconPreviewUrl() {
+                return this.brandingState.has_favicon ? `/branding/favicon.ico?v=${this.brandingState.favicon_version || 0}` : "";
+            },
+            get authentikTokenBadgeText() {
+                if (this.sysSettings.authentik_token_source === "env") return "Configured via .env (read-only)";
+                if (this.sysSettings.authentik_token_source === "ui") return "Configured via UI (encrypted)";
+                return "Not Configured";
+            },
+            get authentikWebhookBadgeText() {
+                if (this.sysSettings.authentik_webhook_source === "env") return "Configured via .env (read-only)";
+                if (this.sysSettings.authentik_webhook_source === "ui") return "Configured via UI (encrypted)";
+                return "Not Configured";
+            },
+            triggerLogoUpload() {
+                if (this.$refs.logoInput) this.$refs.logoInput.click();
+            },
+            triggerFaviconUpload() {
+                if (this.$refs.faviconInput) this.$refs.faviconInput.click();
+            },
+            saveTypedAuthentikToken() {
+                this.saveAuthentikToken(this.authentikTokenInput);
+            },
+            clearAuthentikToken() {
+                this.saveAuthentikToken("");
+            },
+            saveTypedAuthentikWebhookSecret() {
+                this.saveAuthentikWebhookSecret(this.authentikWebhookSecretInput);
+            },
+            clearAuthentikWebhookSecret() {
+                this.saveAuthentikWebhookSecret("");
+            },
+            async saveAuthentikWebhookSecret(secretValue) {
+                this.savingWebhookSecret = true;
+                try {
+                    const res = await apiFetch("/api/admin/settings/authentik-webhook-secret", {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ secret: String(secretValue || "") }),
+                    });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.sysSettings = { ...this.sysSettings, ...data };
+                        this.authentikWebhookSecretInput = "";
+                        notify(data.authentik_webhook_configured ? "Authentik webhook secret saved (encrypted)." : "UI Authentik webhook secret cleared.");
+                    } else {
+                        notify(await readErrorDetail(res, "Failed to update webhook secret."), "error");
+                    }
+                } finally {
+                    this.savingWebhookSecret = false;
+                }
+            },
 
             async loadAll() {
                 this.authentikTestResult = null;
@@ -1635,6 +2482,7 @@
                         maxUserCount: Number(s.upload_max_count_per_user || 0),
                         maxUserTotalMb: Math.round(s.upload_max_user_total_bytes / (1024 * 1024)),
                         maxDomainTotalMb: Math.round(s.upload_max_domain_total_bytes / (1024 * 1024)),
+                        auditLogRetentionDays: Number(s.audit_log_retention_days || 0),
                     };
                 }
             },
@@ -1730,6 +2578,7 @@
                         upload_max_count_per_user: Math.max(0, Math.round(Number(this.quotaForm.maxUserCount || 0))),
                         upload_max_user_total_bytes: Math.round(Number(this.quotaForm.maxUserTotalMb || 10) * 1024 * 1024),
                         upload_max_domain_total_bytes: Math.round(Number(this.quotaForm.maxDomainTotalMb || 50) * 1024 * 1024),
+                        audit_log_retention_days: Math.max(0, Math.round(Number(this.quotaForm.auditLogRetentionDays || 0))),
                     };
                     const res = await apiFetch("/api/admin/settings", {
                         method: "PUT",
@@ -1797,7 +2646,7 @@
         };
     };
 
-    window.backupsPanel = function backupsPanel() {
+    function backupsPanel() {
         return {
             backups: [],
             schedule: { enabled: false, frequency: "daily", hour_utc: 3, weekday: 0, interval_hours: 24, retention_count: 7, last_run_at: "" },
@@ -1824,6 +2673,52 @@
             inspectedLabel: "",
             envManualOpen: false,
             envManualText: "",
+
+            get lastRunDisplay() {
+                return `Last run: ${this.schedule.last_run_at || "Never"}`;
+            },
+            get inspectedEncryptionText() {
+                if (!this.inspectedBackup) return "";
+                return (this.inspectedBackup.encrypted ? "Encrypted" : "Plaintext") + (this.inspectedBackup.has_env ? " + .env" : "");
+            },
+            get inspectedCountsText() {
+                if (!this.inspectedBackup) return "";
+                return `${this.inspectedBackup.domain_count} dom / ${this.inspectedBackup.override_count} ovr / ${this.inspectedBackup.asset_count} ast`;
+            },
+            get inspectedDelegatedText() {
+                if (!this.inspectedBackup) return "";
+                return `${this.inspectedBackup.delegated_user_count} usr / ${(this.inspectedBackup.branding_files || []).length} brand`;
+            },
+            formatBackupSize(bytes) {
+                return formatBytes(bytes);
+            },
+            backupVersionLabel(bak) {
+                return `v${bak.app_version} (schema v${bak.schema_version})`;
+            },
+            backupDownloadUrl(filename) {
+                return `/api/admin/backups/${encodeURIComponent(filename)}/download`;
+            },
+            dismissInspected() {
+                this.inspectedBackup = null;
+            },
+            closeEncModal() {
+                this.encModalOpen = false;
+            },
+            closeRestoreConfirm() {
+                this.restoreConfirmOpen = false;
+            },
+            confirmDeleteBackup(filename) {
+                this.$dispatch("open-confirm", { action: "delete-backup", targetId: filename, label: filename });
+            },
+            inspectStoredRow(bak) {
+                this.inspectStored(bak.filename);
+            },
+            restoreStoredRow(bak) {
+                this.requestRestoreStored(bak.filename);
+            },
+            deleteStoredRow(bak) {
+                this.confirmDeleteBackup(bak.filename);
+            },
 
             async init() {
                 window.addEventListener("backups-updated", () => this.fetchOverview());
@@ -2041,15 +2936,41 @@
         };
     };
 
-    window.updatesPanel = function updatesPanel() {
+    function updatesPanel() {
         return {
-            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.1.0"}`, capabilities: {}, execution: {} },
+            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.2.1"}`, capabilities: {}, execution: {} },
             selectedChannel: "stable",
             checking: false,
             applying: false,
             pollingRestart: false,
             updateCompleted: false,
             updatePollMessage: "",
+
+            get shortRunningCommit() {
+                return this.status.running_commit ? ` (${String(this.status.running_commit).slice(0, 7)})` : "";
+            },
+            get statusHeadlineText() {
+                return this.status.update_available
+                    ? `Update Available: ${this.status.latest_label}`
+                    : `Up to Date (${this.status.latest_label || this.status.current_version})`;
+            },
+            get publishedAtText() {
+                return `Published: ${this.status.published_at || ""}`;
+            },
+            get updateButtonLabel() {
+                if (this.applying) return "Queuing Update...";
+                if (this.pollingRestart) return "Restarting...";
+                return `Update to ${this.status.latest_label || ""}`;
+            },
+            get dockerTagHint() {
+                return this.status.latest_ref || "the new version";
+            },
+            checkUpdatesNow() {
+                this.fetchStatus(true);
+            },
+            loadUpdatesStatus() {
+                this.fetchStatus(false);
+            },
 
             async fetchStatus(forceCheck = false) {
                 this.checking = true;
@@ -2173,7 +3094,7 @@
         };
     };
 
-    window.confirmModal = function confirmModal() {
+    function confirmModal() {
         return {
             show: false,
             domain: null,
@@ -2185,6 +3106,29 @@
             destructive: false,
             loadingUsage: false,
             assetUsage: null,
+            get assetUsageTitle() {
+                return `In-Use Warning: referenced by ${this.assetUsage ? this.assetUsage.total_references : 0} signature(s).`;
+            },
+            get assetUsageCounts() {
+                const u = this.assetUsage || {};
+                return `Templates: ${u.domain_template_count || 0} · Footers: ${u.domain_footer_count || 0} · User Overrides: ${u.user_override_count || 0}`;
+            },
+            get assetUsageDomains() {
+                const d = (this.assetUsage && this.assetUsage.domain_names) || [];
+                return `Domains: ${d.join(", ")}`;
+            },
+            close() {
+                this.show = false;
+            },
+            confirm() {
+                this.$dispatch("confirm-action", {
+                    domain: this.domain,
+                    action: this.action,
+                    targetId: this.targetId,
+                    targetEmail: this.targetEmail,
+                });
+                this.show = false;
+            },
             open(detail) {
                 this.show = true;
                 this.action = detail.action;
@@ -2274,6 +3218,7 @@
                     inject_on_replies: domain.inject_on_replies,
                     trim_whitespace: domain.trim_whitespace,
                     strip_device_signatures: domain.strip_device_signatures,
+                    embed_inline_images: Boolean(domain.embed_inline_images),
                     template_html: domain.template_html,
                     footer_enabled: domain.footer_enabled,
                     footer_html: domain.footer_html,
@@ -2344,5 +3289,30 @@
                 notify(await readErrorDetail(res, "Failed to delete backup."), "error");
             }
         }
+    });
+
+    document.addEventListener("alpine:init", () => {
+        if (!window.Alpine || typeof window.Alpine.data !== "function") return;
+        window.Alpine.data("appShell", appShell);
+        window.Alpine.data("toastManager", toastManager);
+        window.Alpine.data("rawHtmlToggle", rawHtmlToggle);
+        window.Alpine.data("editorGuideModal", editorGuideModal);
+        window.Alpine.data("addDomainModal", addDomainModal);
+        window.Alpine.data("personalAssetsPanel", personalAssetsPanel);
+        window.Alpine.data("domainManager", domainManager);
+        window.Alpine.data("domainSettingsModal", domainSettingsModal);
+        window.Alpine.data("sanitizerModal", sanitizerModal);
+        window.Alpine.data("previewModal", previewModal);
+        window.Alpine.data("imagePickerModal", imagePickerModal);
+        window.Alpine.data("dryRunPanel", dryRunPanel);
+        window.Alpine.data("assetsPanel", assetsPanel);
+        window.Alpine.data("assetMetaModal", assetMetaModal);
+        window.Alpine.data("imageEditorModal", imageEditorModal);
+        window.Alpine.data("auditPanel", auditPanel);
+        window.Alpine.data("accessControlPanel", accessControlPanel);
+        window.Alpine.data("brandingSettingsPanel", brandingSettingsPanel);
+        window.Alpine.data("backupsPanel", backupsPanel);
+        window.Alpine.data("updatesPanel", updatesPanel);
+        window.Alpine.data("confirmModal", confirmModal);
     });
 })();

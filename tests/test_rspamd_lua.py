@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import email
 import json
 import os
 import quopri
@@ -118,6 +119,7 @@ def load_opensigweave_lua(
     *,
     api_response: dict[str, Any] | None = None,
     with_to_utf8: Any = None,
+    cache_ttl: int = 0,
 ) -> tuple[LuaRuntime, Any, list[dict[str, Any]], list[bytes]]:
     lua = LuaRuntime(encoding=None, unpack_returned_tuples=True)
     logs: list[bytes] = []
@@ -133,6 +135,8 @@ def load_opensigweave_lua(
     def _convert_obj_for_lua(obj: Any):
         if isinstance(obj, dict):
             return lua.table_from({k.encode("utf-8"): _convert_obj_for_lua(v) for k, v in obj.items()})
+        if isinstance(obj, list):
+            return lua.table_from([_convert_obj_for_lua(v) for v in obj])
         if isinstance(obj, str):
             return obj.encode("utf-8")
         return obj
@@ -198,7 +202,7 @@ def load_opensigweave_lua(
                 {
                     b"api_url": b"http://opensigweave.local:8085/api/signature",
                     b"api_key": b"test-engine-key-secret",
-                    b"cache_ttl": 0,
+                    b"cache_ttl": int(cache_ttl),
                 }
             ),
             b"register_symbol": lambda _self, _def: None,
@@ -422,7 +426,11 @@ def test_lua_charset_transcoding_and_unsupported_skip() -> None:
     assert mp_mod is True
     assert not _has_bare_lf(mp_msg)
     assert b'charset="utf-8"' in mp_msg
-    assert "Café crème".encode("utf-8") in _qp_decode_bytes(mp_msg.split(b"\r\n\r\n", 2)[2].split(b"--bnd123--")[0])
+    parsed_mp = email.message_from_bytes(mp_msg)
+    sub_types = {part.get_content_type(): part.get_payload(decode=True) for part in parsed_mp.walk() if not part.is_multipart()}
+    assert "text/plain" in sub_types and "text/html" in sub_types
+    assert "Café crème".encode("utf-8") in sub_types["text/plain"]
+    assert "Café crème".encode("utf-8") in sub_types["text/html"]
 
     # Unknown charset must NOT be relabeled as UTF-8
     unk_mod, unk_msg, _ = mod[b"transform_message"](
@@ -616,3 +624,405 @@ def test_lua_clean_trailing_html_large_thread_performance() -> None:
     elapsed = time.monotonic() - t0
     assert elapsed < 0.25
     assert cleaned.endswith(b"History line 1234567890</p>")
+
+
+def test_lua_quoted_history_protection_in_forwards_and_plain_replies() -> None:
+    lua, mod, _, _ = load_opensigweave_lua()
+    flags = lua.table_from({b"trim_whitespace": True, b"strip_device_signatures": True})
+
+    # Forwarded plain email (not flagged as reply, yet contains forwarded history with iPad signoff)
+    fwd_plain = (
+        b"Please review below\r\n"
+        b"Sent from my iPhone\r\n"
+        b"---------- Forwarded message ---------\r\n"
+        b"From: bob@example.com\r\n"
+        b"Sent from my iPad\r\n"
+    )
+    ctx = lua.table_from(
+        {
+            b"html_sig": b"<p>CORP SIG</p>",
+            b"plain_sig": b"CORP SIG",
+            b"is_reply": False,
+            b"flags": flags,
+        }
+    )
+    ok_fwd, msg_fwd, _ = mod[b"transform_message"](
+        b"From: alice@example.com\r\nContent-Type: text/plain; charset=utf-8\r\n",
+        fwd_plain,
+        b"text/plain; charset=utf-8",
+        b"7bit",
+        ctx,
+    )
+    assert ok_fwd is True
+    assert msg_fwd is not None
+    parsed_fwd = email.message_from_bytes(msg_fwd)
+    fwd_parts = {p.get_content_type(): p.get_payload(decode=True).decode("utf-8") for p in parsed_fwd.walk() if not p.is_multipart()}
+    assert "Sent from my iPad" in fwd_parts["text/plain"]
+    assert "Sent from my iPad" in fwd_parts["text/html"]
+
+    # Flat plain reply with quoted > Sent from my iPad preserved in both parts while top-level iPhone is stripped
+    plain_reply = (
+        b"Sounds good.\r\n\r\nSent from my iPhone\r\n\r\n"
+        b"On Mon wrote:\r\n> Prior text\r\n> Sent from my iPad\r\n"
+    )
+    reply_ctx = lua.table_from(
+        {
+            b"html_sig": b"<p>CORP SIG</p>",
+            b"plain_sig": b"CORP SIG",
+            b"is_reply": True,
+            b"flags": flags,
+        }
+    )
+    ok_rep, msg_rep, _ = mod[b"transform_message"](
+        b"From: alice@example.com\r\nIn-Reply-To: <m1@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n",
+        plain_reply,
+        b"text/plain; charset=utf-8",
+        b"7bit",
+        reply_ctx,
+    )
+    assert ok_rep is True
+    parsed_rep = email.message_from_bytes(msg_rep)
+    rep_parts = {p.get_content_type(): p.get_payload(decode=True).decode("utf-8") for p in parsed_rep.walk() if not p.is_multipart()}
+    assert "Sent from my iPhone" not in rep_parts["text/plain"]
+    assert "Sent from my iPhone" not in rep_parts["text/html"]
+    assert "Sent from my iPad" in rep_parts["text/plain"]
+    assert "Sent from my iPad" in rep_parts["text/html"]
+
+    # Nested Outlook mobile div must be cleanly balanced-removed without stripping sibling wrapper
+    nested_outlook = (
+        b'<div id="outer"><p>Hello</p>'
+        b'<div id="ms-outlook-mobile-signature"><div><span>Get Outlook for iOS</span></div></div>'
+        b'<div class="gmail_quote"><blockquote>Keep quoted</blockquote></div></div>'
+    )
+    out_nested, _ = mod[b"splice_body_logic"](nested_outlook, mod[b"html_splitters"], b"<p>SIG</p>", True, True, flags, None)
+    out_nested_s = out_nested.decode("utf-8")
+    assert "Get Outlook for iOS" not in out_nested_s
+    assert "ms-outlook-mobile-signature" not in out_nested_s
+    assert "Keep quoted" in out_nested_s
+
+    # strip_leading_empty_html must preserve attributed containers like zmail_extra
+    preserved = mod[b"strip_leading_empty_html"](b'<div class="zmail_extra"><hr><p>Quoted</p></div>', True)
+    assert b'class="zmail_extra"' in preserved
+
+
+def test_lua_mobile_strip_trailing_window_performance() -> None:
+    _lua, mod, _, _ = load_opensigweave_lua()
+    middle_block = b"<p>Line data 1234567890</p>" * 5000
+    large_html = (
+        middle_block
+        + b"<p>Mid-thread reference: Sent from my iPhone inside body</p>"
+        + middle_block
+        + b"<div>Sent from my iPhone</div>"
+    )
+    assert len(large_html) > 250_000
+    t0 = time.monotonic()
+    stripped = mod[b"strip_mobile_signoffs"](large_html, True)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.15
+    assert b"Mid-thread reference: Sent from my iPhone inside body" in stripped
+    assert not stripped.rstrip().endswith(b"<div>Sent from my iPhone</div>")
+
+
+def test_lua_multipart_mixed_plain_upgrade_to_nested_alternative() -> None:
+    lua, mod, _, _ = load_opensigweave_lua()
+    flags = lua.table_from({b"trim_whitespace": True, b"strip_device_signatures": False})
+    ctx = lua.table_from(
+        {
+            b"html_sig": b"<p><strong>Alice</strong><br>ACME Corp</p>",
+            b"plain_sig": b"Alice\nACME Corp",
+            b"is_reply": False,
+            b"flags": flags,
+        }
+    )
+
+    attachment_bytes = b"col1,col2\n1,2\n"
+    attachment_b64 = base64.b64encode(attachment_bytes).decode("ascii")
+    mixed_plain_body = (
+        "--mixbnd\r\n"
+        'Content-Type: text/plain; charset="utf-8"\r\n'
+        "Content-Transfer-Encoding: 7bit\r\n\r\n"
+        "Please find report attached.\r\n"
+        "--mixbnd\r\n"
+        'Content-Type: text/csv; name="report.csv"\r\n'
+        'Content-Disposition: attachment; filename="report.csv"\r\n'
+        "Content-Transfer-Encoding: base64\r\n\r\n"
+        f"{attachment_b64}\r\n"
+        "--mixbnd--\r\n"
+    ).encode("utf-8")
+
+    ok, raw_out, _ = mod[b"transform_message"](
+        b'From: alice@example.com\r\nContent-Type: multipart/mixed; boundary="mixbnd"\r\n',
+        mixed_plain_body,
+        b'multipart/mixed; boundary="mixbnd"',
+        b"7bit",
+        ctx,
+    )
+    assert ok is True
+    assert raw_out is not None
+    assert not _has_bare_lf(raw_out)
+
+    parsed = email.message_from_bytes(raw_out)
+    assert parsed.get_content_type() == "multipart/mixed"
+    children = parsed.get_payload()
+    assert len(children) == 2
+    assert children[0].get_content_type() == "multipart/alternative"
+    alt_types = {p.get_content_type(): p.get_payload(decode=True).decode("utf-8") for p in children[0].get_payload()}
+    assert "Please find report attached." in alt_types["text/plain"]
+    assert "ACME Corp" in alt_types["text/plain"]
+    assert "<strong>Alice</strong>" in alt_types["text/html"]
+    assert children[1].get_filename() == "report.csv"
+    assert children[1].get_payload(decode=True) == attachment_bytes
+
+    # If a text/html sibling already exists in multipart/mixed, do NOT nest text/plain into multipart/alternative
+    mixed_with_html = (
+        "--mixboth\r\n"
+        'Content-Type: text/plain; charset="utf-8"\r\n\r\nPlain part\r\n'
+        "--mixboth\r\n"
+        'Content-Type: text/html; charset="utf-8"\r\n\r\n<p>HTML part</p>\r\n'
+        "--mixboth\r\n"
+        'Content-Type: application/pdf; name="doc.pdf"\r\n'
+        'Content-Disposition: attachment; filename="doc.pdf"\r\n'
+        "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n"
+        "--mixboth--\r\n"
+    ).encode("utf-8")
+    ok_both, raw_both, _ = mod[b"transform_message"](
+        b'From: alice@example.com\r\nContent-Type: multipart/mixed; boundary="mixboth"\r\n',
+        mixed_with_html,
+        b'multipart/mixed; boundary="mixboth"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_both is True
+    parsed_both = email.message_from_bytes(raw_both)
+    assert [c.get_content_type() for c in parsed_both.get_payload()] == ["text/plain", "text/html", "application/pdf"]
+
+
+def test_lua_inline_cid_embedding_across_mime_structures() -> None:
+    lua, mod, _, _ = load_opensigweave_lua()
+    flags = lua.table_from({b"trim_whitespace": True, b"strip_device_signatures": False})
+    img_bytes = b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456"
+    img_b64 = base64.b64encode(img_bytes).decode("ascii")
+    cid_val = b"osw-logo-1@opensigweave.local"
+    inline_images = lua.table_from(
+        [
+            lua.table_from(
+                {
+                    b"cid": cid_val,
+                    b"filename": b"logo.png",
+                    b"content_type": b"image/png",
+                    b"data_base64": img_b64.encode("ascii"),
+                }
+            )
+        ]
+    )
+    ctx = lua.table_from(
+        {
+            b"html_sig": b'<p><img src="cid:osw-logo-1@opensigweave.local" alt="Logo"></p>',
+            b"plain_sig": b"Plain Sig",
+            b"is_reply": False,
+            b"flags": flags,
+            b"inline_images": inline_images,
+        }
+    )
+
+    # 1. Flat HTML -> multipart/related
+    ok_flat_html, out_flat_html, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: text/html; charset="utf-8"\r\n',
+        b"<p>Hello</p>",
+        b'text/html; charset="utf-8"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_flat_html is True
+    assert not _has_bare_lf(out_flat_html)
+    msg_fh = email.message_from_bytes(out_flat_html)
+    assert msg_fh.get_content_type() == "multipart/related"
+    fh_parts = msg_fh.get_payload()
+    assert len(fh_parts) == 2
+    assert fh_parts[0].get_content_type() == "text/html"
+    assert fh_parts[1].get_content_type() == "image/png"
+    assert fh_parts[1]["Content-ID"] == "<osw-logo-1@opensigweave.local>"
+    assert fh_parts[1].get_payload(decode=True) == img_bytes
+
+    # 2. Flat plain -> multipart/alternative -> multipart/related
+    ok_flat_plain, out_flat_plain, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: text/plain; charset="utf-8"\r\n',
+        b"Hello flat plain\r\n",
+        b'text/plain; charset="utf-8"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_flat_plain is True
+    assert not _has_bare_lf(out_flat_plain)
+    msg_fp = email.message_from_bytes(out_flat_plain)
+    assert msg_fp.get_content_type() == "multipart/alternative"
+    fp_children = msg_fp.get_payload()
+    assert fp_children[0].get_content_type() == "text/plain"
+    assert fp_children[1].get_content_type() == "multipart/related"
+    assert [p.get_content_type() for p in fp_children[1].get_payload()] == ["text/html", "image/png"]
+
+    # 3. Existing multipart/alternative -> text/html wrapped into multipart/related
+    alt_body = (
+        b"--altb\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi\r\n"
+        b"--altb\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p>\r\n"
+        b"--altb--\r\n"
+    )
+    ok_alt, out_alt, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: multipart/alternative; boundary="altb"\r\n',
+        alt_body,
+        b'multipart/alternative; boundary="altb"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_alt is True
+    msg_alt = email.message_from_bytes(out_alt)
+    assert msg_alt.get_content_type() == "multipart/alternative"
+    assert [p.get_content_type() for p in msg_alt.get_payload()] == ["text/plain", "multipart/related"]
+
+    # 4. Existing flat multipart/related -> append CID without nesting AND deduplicate existing Content-ID
+    rel_existing_body = (
+        b"--relb\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p>\r\n"
+        b"--relb\r\nContent-Type: image/png\r\nContent-ID: <osw-logo-1@opensigweave.local>\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n"
+        b"--relb--\r\n"
+    )
+    ok_rel_dedup, out_rel_dedup, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: multipart/related; type="text/html"; boundary="relb"\r\n',
+        rel_existing_body,
+        b'multipart/related; type="text/html"; boundary="relb"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_rel_dedup is True
+    msg_rel_dedup = email.message_from_bytes(out_rel_dedup)
+    cids_dedup = [p["Content-ID"] for p in msg_rel_dedup.walk() if p["Content-ID"]]
+    assert cids_dedup == ["<osw-logo-1@opensigweave.local>"]
+
+    rel_no_logo_body = (
+        b"--relnew\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p>\r\n"
+        b"--relnew\r\nContent-Type: image/gif\r\nContent-ID: <user-inline@mail>\r\nContent-Transfer-Encoding: base64\r\n\r\nR0lGODlh\r\n"
+        b"--relnew--\r\n"
+    )
+    ok_rel_add, out_rel_add, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: multipart/related; type="text/html"; boundary="relnew"\r\n',
+        rel_no_logo_body,
+        b'multipart/related; type="text/html"; boundary="relnew"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_rel_add is True
+    msg_rel_add = email.message_from_bytes(out_rel_add)
+    assert msg_rel_add.get_content_type() == "multipart/related"
+    assert [p.get_content_type() for p in msg_rel_add.get_payload()] == ["text/html", "image/gif", "image/png"]
+
+    # 5. Nested multipart/related -> multipart/alternative -> text/html must attach CID part exactly once
+    nested_rel_body = (
+        b"--toprel\r\n"
+        b'Content-Type: multipart/alternative; boundary="inalt"\r\n\r\n'
+        b"--inalt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHi\r\n"
+        b"--inalt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p>\r\n"
+        b"--inalt--\r\n"
+        b"--toprel--\r\n"
+    )
+    ok_nrel, out_nrel, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: multipart/related; boundary="toprel"\r\n',
+        nested_rel_body,
+        b'multipart/related; boundary="toprel"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_nrel is True
+    msg_nrel = email.message_from_bytes(out_nrel)
+    cids_nrel = [p["Content-ID"] for p in msg_nrel.walk() if p["Content-ID"]]
+    assert cids_nrel == ["<osw-logo-1@opensigweave.local>"]
+
+    # 6. multipart/mixed plain-only upgrade also embeds CID images inside nested multipart/alternative -> multipart/related
+    att_b64 = base64.b64encode(b"PDFDATA").decode("ascii")
+    mixed_cid_body = (
+        b"--mixcid\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee file\r\n"
+        b'--mixcid\r\nContent-Type: application/pdf; name="a.pdf"\r\nContent-Disposition: attachment; filename="a.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\n'
+        + att_b64.encode("ascii")
+        + b"\r\n--mixcid--\r\n"
+    )
+    ok_mcid, out_mcid, _ = mod[b"transform_message"](
+        b'From: a@example.com\r\nContent-Type: multipart/mixed; boundary="mixcid"\r\n',
+        mixed_cid_body,
+        b'multipart/mixed; boundary="mixcid"',
+        b"7bit",
+        ctx,
+    )
+    assert ok_mcid is True
+    assert not _has_bare_lf(out_mcid)
+    msg_mcid = email.message_from_bytes(out_mcid)
+    cids_mcid = [p["Content-ID"] for p in msg_mcid.walk() if p["Content-ID"]]
+    assert cids_mcid == ["<osw-logo-1@opensigweave.local>"]
+    assert msg_mcid.get_payload()[1].get_payload(decode=True) == b"PDFDATA"
+
+
+def test_lua_cid_cache_deduplication_and_incremental_eviction() -> None:
+    lua, mod, _http_calls, _logs = load_opensigweave_lua(cache_ttl=30)
+    mod[b"clear_caches"]()
+
+    img_entry = lua.table_from(
+        {
+            b"cid": b"shared-logo@opensigweave.cid",
+            b"filename": b"logo.png",
+            b"content_type": b"image/png",
+            b"data_base64": b"ZmFrZS1sb2dvLWJ5dGVz",
+        }
+    )
+    for sender in ("user1@example.com", "user2@example.com", "user3@example.com"):
+        payload = lua.table_from(
+            {
+                b"html": b'<p><img src="cid:shared-logo@opensigweave.cid"></p>',
+                b"text": b"Sig",
+                b"inject_on_replies": True,
+                b"inline_images": lua.table_from([img_entry]),
+            }
+        )
+        mod[b"cache_store_response"](f"{sender}|0|1".encode("utf-8"), payload, 1000, 3, 2)
+
+    stats = mod[b"get_cache_stats"]()
+    assert stats[b"sig_count"] == 3
+    assert stats[b"cid_count"] == 1  # Shared logo stored once across 3 senders
+
+    loaded = mod[b"cache_load_response"](b"user2@example.com|0|1", 1005)
+    assert loaded is not None
+    assert loaded[b"inline_images"][1][b"data_base64"] == b"ZmFrZS1sb2dvLWJ5dGVz"
+
+    # Incremental eviction removes only 1 oldest entry on overflow, keeping newer valid entries intact
+    payload4 = lua.table_from({b"html": b"<p>4</p>", b"text": b"4", b"inject_on_replies": True})
+    mod[b"cache_store_response"](b"user4@example.com|0|1", payload4, 1001, 3, 2)
+    stats_after = mod[b"get_cache_stats"]()
+    assert stats_after[b"sig_count"] == 3  # Incremented eviction kept 2 prior entries + new one
+    assert mod[b"cache_load_response"](b"user4@example.com|0|1", 1002) is not None
+
+
+def test_lua_cid_size_budget_skips_injection_over_max_message_size() -> None:
+    huge_b64 = base64.b64encode(b"X" * 200_000).decode("ascii")
+    lua, mod, http_calls, _logs = load_opensigweave_lua(
+        api_response={
+            "html": '<p><img src="cid:big@opensigweave.cid"></p>',
+            "text": "Sig",
+            "inject_on_replies": True,
+            "trim_whitespace": True,
+            "strip_device_signatures": False,
+            "inline_images": [
+                {
+                    "cid": "big@opensigweave.cid",
+                    "filename": "big.png",
+                    "content_type": "image/png",
+                    "data_base64": huge_b64,
+                }
+            ],
+        }
+    )
+    # 15MB default MAX_MESSAGE_SIZE: simulate message right near limit so adding huge_b64 crosses 15MB
+    task = _MockTask(
+        lua,
+        headers={"Content-Type": b"text/plain"},
+        raw_body=b"Short body\r\n",
+        size=(15 * 1024 * 1024) - 1024,
+    )
+    assert mod[b"inject_signature"](task) is True
+    assert len(http_calls) == 1
+    assert task.updated_message is None  # Skipped cleanly so MTA message_size_limit isn't exceeded

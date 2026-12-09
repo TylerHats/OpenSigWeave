@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, Column, ForeignKey, Integer, String, Text, UniqueConstraint, create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy import Boolean, Column, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, event
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 DEFAULT_TEMPLATE_HTML = (
@@ -29,8 +32,11 @@ DEFAULT_APP_SETTINGS: dict[str, str] = {
     "backup_schedule_interval_hours": "24",
     "backup_retention_count": "7",
     "backup_last_run_at": "",
+    "audit_log_retention_days": "0",
+    "roles_invalidated_at": "0",
     "update_channel": "stable",  # stable | alpha
     "authentik_api_token_enc": "",
+    "authentik_webhook_secret_enc": "",
     "plus_address_handling_enabled": "false",
     "plus_address_fallback_override": "true",
     "plus_address_preserve_tag_in_email_var": "false",
@@ -60,6 +66,7 @@ class DomainDB(Base):
     footer_enabled = Column(Boolean, default=False, nullable=False)
     footer_html = Column(Text, default="", nullable=False)
     custom_attributes_json = Column(Text, default="[]", nullable=False)
+    embed_inline_images = Column(Boolean, default=False, nullable=False)
 
 
 class UserOverrideDB(Base):
@@ -69,9 +76,17 @@ class UserOverrideDB(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_email = Column(String, unique=True, index=True, nullable=False)
+    domain_name = Column(String, default="", index=True, nullable=False)
     html_content = Column(Text, default="", nullable=False)
     is_disabled = Column(Boolean, default=False, nullable=False)
     set_by_admin = Column(Boolean, default=False, nullable=False)
+
+
+@event.listens_for(UserOverrideDB, "before_insert")
+@event.listens_for(UserOverrideDB, "before_update")
+def _sync_override_domain_name(_mapper: Any, _connection: Any, target: UserOverrideDB) -> None:
+    email_val = (target.user_email or "").strip().lower()
+    target.domain_name = email_val.rsplit("@", 1)[-1] if "@" in email_val else ""
 
 
 class TemplateRevisionDB(Base):
@@ -95,6 +110,7 @@ class AuditLogDB(Base):
     """Administrative and user mutation audit log."""
 
     __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_logs_domain_id", "domain_name", "id"),)
 
     id = Column(Integer, primary_key=True, index=True)
     timestamp = Column(String, default=utc_now_iso, index=True, nullable=False)
@@ -235,25 +251,91 @@ def create_session_factory(engine: Engine) -> sessionmaker:
     return sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
+APP_SETTINGS_CACHE_TTL = 60.0
+_APP_SETTINGS_CACHE_LOCK = threading.RLock()
+_APP_SETTINGS_CACHE: weakref.WeakKeyDictionary[Engine, tuple[float, dict[str, str]]] = weakref.WeakKeyDictionary()
+
+
+def _resolve_db_engine(db: Session) -> Optional[Engine]:
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return None
+    if isinstance(bind, Connection):
+        return bind.engine
+    return bind if isinstance(bind, Engine) else None
+
+
+def invalidate_app_settings_cache(engine: Optional[Engine] = None) -> None:
+    """Clear in-memory AppSettingDB cache for one engine or all engines."""
+    with _APP_SETTINGS_CACHE_LOCK:
+        if engine is None:
+            _APP_SETTINGS_CACHE.clear()
+        else:
+            _APP_SETTINGS_CACHE.pop(engine, None)
+
+
+def _has_pending_app_setting_changes(db: Session) -> bool:
+    return bool(db.info.get("_osw_settings_dirty_tx")) or any(
+        isinstance(obj, AppSettingDB) for obj in (*db.new, *db.dirty, *db.deleted)
+    )
+
+
+def get_cached_app_setting_fast(engine: Optional[Engine], key: str) -> Optional[str]:
+    """Return cached app setting string when cache is warm and fresh, else None without hitting DB."""
+    if engine is None:
+        return None
+    now = time.monotonic()
+    with _APP_SETTINGS_CACHE_LOCK:
+        cached_entry = _APP_SETTINGS_CACHE.get(engine)
+        if cached_entry and (now - cached_entry[0]) < APP_SETTINGS_CACHE_TTL:
+            return cached_entry[1].get(key, DEFAULT_APP_SETTINGS.get(key, ""))
+    return None
+
+
 def get_app_settings(db: Session) -> dict[str, str]:
-    """Return merged application settings from DB overlaid onto defaults."""
+    """Return merged application settings from DB overlaid onto defaults (TTL-cached per engine)."""
+    engine = _resolve_db_engine(db)
+    bypass_cache = engine is None or _has_pending_app_setting_changes(db)
+    now = time.monotonic()
+
+    if not bypass_cache and engine is not None:
+        with _APP_SETTINGS_CACHE_LOCK:
+            cached_entry = _APP_SETTINGS_CACHE.get(engine)
+            if cached_entry and (now - cached_entry[0]) < APP_SETTINGS_CACHE_TTL:
+                return dict(cached_entry[1])
+
     merged = dict(DEFAULT_APP_SETTINGS)
     rows = db.query(AppSettingDB).all()
     for row in rows:
         merged[str(row.key)] = str(row.value)
+
+    if not bypass_cache and engine is not None:
+        with _APP_SETTINGS_CACHE_LOCK:
+            _APP_SETTINGS_CACHE[engine] = (now, dict(merged))
     return merged
 
 
 def get_app_setting(db: Session, key: str) -> str:
     """Fetch a single persistent app setting with default fallback."""
-    row = db.query(AppSettingDB).filter(AppSettingDB.key == key).first()
-    if row is not None:
-        return str(row.value)
-    return DEFAULT_APP_SETTINGS.get(key, "")
+    return get_app_settings(db).get(key, DEFAULT_APP_SETTINGS.get(key, ""))
 
 
 def set_app_settings(db: Session, updates: dict[str, str]) -> dict[str, str]:
-    """Upsert app settings keys in DB within caller's session/transaction."""
+    """Upsert app settings keys in DB within caller's session/transaction and invalidate cache safely."""
+    engine = _resolve_db_engine(db)
+    db.info["_osw_settings_dirty_tx"] = True
+    if engine is not None and not db.info.get("_osw_settings_invalidation_hooked"):
+        db.info["_osw_settings_invalidation_hooked"] = True
+
+        def _clear_on_finish(session: Session, *_args: Any) -> None:
+            if not session.info.pop("_osw_settings_dirty_tx", False):
+                return
+            invalidate_app_settings_cache(_resolve_db_engine(session) or engine)
+
+        event.listen(db, "after_commit", _clear_on_finish)
+        event.listen(db, "after_rollback", _clear_on_finish)
+
     now = utc_now_iso()
     for key, val in updates.items():
         str_val = str(val)
@@ -264,6 +346,7 @@ def set_app_settings(db: Session, updates: dict[str, str]) -> dict[str, str]:
         else:
             db.add(AppSettingDB(key=key, value=str_val, updated_at=now))
     db.flush()
+    invalidate_app_settings_cache(engine)
     return get_app_settings(db)
 
 
@@ -362,6 +445,7 @@ def serialize_domain(domain_obj: DomainDB) -> dict[str, Any]:
         "footer_enabled": bool(domain_obj.footer_enabled),
         "footer_html": domain_obj.footer_html or "",
         "custom_attributes": parse_custom_attributes(domain_obj),
+        "embed_inline_images": bool(getattr(domain_obj, "embed_inline_images", False)),
     }
 
 

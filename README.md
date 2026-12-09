@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.2.1"><img src="https://img.shields.io/badge/Release-v3.2.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.2.1" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.0"><img src="https://img.shields.io/badge/Release-v3.3.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.3.0" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -42,14 +42,14 @@ flowchart LR
 
 | Area | Capabilities |
 | :--- | :--- |
-| **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers, `multipart/digest`, and inline/named attachments), flat `text/plain` → `multipart/alternative` upgrades, flat `text/html` injection, UTF-8 charset transcoding (CP1252/ISO-8859-1) & CRLF normalization, nested S/MIME, PGP & calendar invite skipping, inline reply placement with duplicate guards, automated/list suppression, mobile sign-off stripping, and O(1) tail whitespace normalization. |
-| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), **Local Fallback Profiles** for shared/non-Authentik mailboxes (auto-deactivated if later created in Authentik), API-side **plus-address (`user+tag@domain`) subaddress handling**, and nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`). |
+| **Gateway MIME Engine** | Boundary-aware multipart parsing (preserves `--` dividers, `multipart/digest`, and inline/named attachments), flat `text/plain` & attachment (`multipart/mixed`) → `multipart/alternative` upgrades, optional inline CID logo embedding (`multipart/related` with shared deduplicated Lua cache & size-budget guard), UTF-8 charset transcoding (CP1252/ISO-8859-1) & CRLF normalization, S/MIME/PGP/ICS skipping, quoted-history-safe reply injection, automated/list suppression, and 3 KB tail-window mobile sign-off stripping. |
+| **Dynamic Templates & Conditionals** | Built-in variables (`first_name`, `last_name`, `title`, `phone`, `email`, `domain_name`), **per-domain custom Authentik attributes** (with dot-path support), **Local Fallback Profiles** for shared/non-Authentik mailboxes (auto-deactivated if later created in Authentik), API-side **plus-address (`user+tag@domain`) subaddress handling**, nested conditional blocks (`{{#if}}`, `{{else}}`, `{{#unless}}`), and a **Pre-Save Template Linter** catching unclosed blocks and unknown attributes. |
 | **Domain Governance & Footers** | Per-domain **Domain-Wide Footers** appended below signatures (or standalone) that honor user kill switches; strict `allow_overrides` enforcement (`set_by_admin` overrides remain supported); per-user kill switches for service accounts (`noreply@`, `billing@`). |
-| **Security Hardening** | **Three-tier RBAC** (Global Admins, Scoped Domain Admins, Multi-Signature Delegated Users), CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews, strict CSP with self-hosted Quill 2 & Alpine.js, `SECRET_KEY` enforcement, constant-time `X-Engine-Key` checks, AES-256-GCM encrypted UI settings, sliding-window rate limits, CSV formula-injection escaping, and verified Authentik TLS. |
+| **Security Hardening** | **Three-tier RBAC** (Global Admins, Scoped Domain Admins, Multi-Signature Delegated Users), CSRF + Origin protection, `nh3` server-side HTML allowlist sanitization, `<iframe sandbox="">` previews, strict `script-src 'self'` CSP (`@alpinejs/csp`, zero `'unsafe-eval'`) with `x-ignore`-isolated Quill editors & pre-load `DOMParser` sanitization, live Authentik role revocation + webhook cache invalidation (`POST /api/webhooks/authentik`), hardened `O_NOFOLLOW` bare-metal updater, strict backup manifest verification, AES-256-GCM encrypted UI secrets, bounded rate limits, and verified Authentik API + OIDC TLS. |
 | **Access Control & Delegation** | **Global-Admin-only Access Control** lets one Authentik SSO user manage delegated individual email signatures via dropdown and/or act as a scoped Domain Admin for specific domains, with live Authentik email/group verification, `Authentik` / `Local` profile badges, and flagged/disabled Global Admin protection. |
-| **Assets, Branding & Crop Editor** | Scoped image bins (**Personal**, **Domain**, **Global**) with configurable upload/storage quotas, **UI Branding Editor** (App Name, Color, Logo, Favicon), EXIF stripping, **Non-Destructive Crop / Rotate / Flip / Resize Modal** (with dark/light transparency checkerboards & signature width presets), **In-Use Deletion Warnings**, and Global Admin **Orphan Asset Cleanup**. |
-| **Backups & Self-Updates** | WAL-safe SQLite + asset + branding snapshots, automated backup scheduler with retention pruning, pre-restore **Archive Inspector**, opt-in **AES-256-GCM encrypted exports** including `.env`, hardened archive restore, and built-in **Stable / Alpha Self-Updates** with live restart polling, systemd `ReadWritePaths` handling, and Mailcow `opensigweave.lua` change alerts / auto-sync. |
-| **Operations & Diagnostics** | **Test Lookup (Dry Run)** simulator, **Template Revision History** with one-click rollback, domain-filtered & searchable **Audit Log** with CSV/JSON export (toggleable for Domain Admins), `/healthz` endpoint, UI-configurable Authentik API token, and automatic SQLite schema migrations. |
+| **Assets, Branding & Crop Editor** | Scoped image bins (**Personal**, **Domain**, **Global**) with active + `orig_*` original quota accounting and edit throttling, **UI Branding Editor** (App Name, Color, Logo, Favicon), EXIF stripping, **Non-Destructive Crop / Rotate / Flip / Resize Modal** (animated GIF preservation, dark/light checkerboards & width presets), ETag `304` caching, **In-Use Deletion Warnings**, and Global Admin **Orphan Asset Cleanup**. |
+| **Backups & Self-Updates** | WAL-safe SQLite + asset + branding snapshots, streaming `.tar.gz` / AES-256-GCM encrypted exports & uploads, automated backup scheduler with retention pruning, pre-restore **Archive Inspector**, hardened archive restore with stale-file cleanup, and built-in **Stable / Alpha Self-Updates** with dependency rollback safety, live restart polling, systemd `ReadWritePaths` handling, and Mailcow `opensigweave.lua` sync. |
+| **Operations & Diagnostics** | **Test Lookup (Dry Run)** simulator with inline CID & skipped-image diagnostics, **Template Revision History** with one-click rollback, indexed & domain-filtered **Audit Log** with CSV/JSON export and configurable retention pruning, `/healthz` endpoint, memory-cached `AppSettingDB`, GitHub Actions CI, and automatic SQLite schema migrations. |
 
 ---
 
@@ -75,7 +75,7 @@ New outbound messages are supported across **all** mail clients, with automatic 
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.2.1`).
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.3.0`).
 
 1. **Generate required secrets and create `.env`:**
    ```bash
@@ -284,7 +284,7 @@ server {
    ```hcl
    .include "$LOCAL_CONFDIR/local.d/opensigweave.conf"
    ```
-   Either set `OPENSIGWEAVE_API_URL` and `OPENSIGWEAVE_API_KEY` as environment variables on `rspamd-mailcow` in Mailcow's `docker-compose.override.yml`, or enter them directly in `local.d/opensigweave.conf` (`chmod 640`, `chown root:messagebus`).
+   Either set `OPENSIGWEAVE_API_URL` and `OPENSIGWEAVE_API_KEY` as environment variables on `rspamd-mailcow` in Mailcow's `docker-compose.override.yml`, or enter them directly in `local.d/opensigweave.conf` (`chmod 640`, `chown root:messagebus`). Leave `inline_cid_enabled = true` (default) if you enable per-domain inline CID logo embedding, or set `inline_cid_enabled = false` to disable CID attachments globally in Rspamd.
 
 3. **Restart Rspamd and verify initialization:**
    ```bash
@@ -307,16 +307,19 @@ server {
 | `AUTHENTIK_SLUG` | Yes | — | Authentik application slug. |
 | `CLIENT_ID` / `CLIENT_SECRET` | Yes | — | OIDC provider credentials. |
 | `AUTHENTIK_API_TOKEN` | Recommended | — | Read-only Authentik Service Account API token (or configure encrypted via **Admin → Branding & Settings** when omitted from `.env`). |
+| `AUTHENTIK_WEBHOOK_SECRET` | Optional | — | Shared Bearer / `X-Webhook-Secret` token for `POST /api/webhooks/authentik` cache & role invalidation (or configure encrypted in **Admin → Branding & Settings**). |
 | `DATA_DIR` | No | `.` (`/data` in Docker) | Directory holding `opensigweave.db`, `assets/`, and `backups/`. |
 | `BRANDING_DIR` | No | `branding` (`/app/branding`) | Writable directory containing optional `logo.png`, `favicon.ico`, and `settings.json`. |
 | `ENV_FILE_PATH` | No | `.env` | Path to `.env` for encrypted backup exports & bare-metal restores. |
 | `GITHUB_TOKEN` | No | — | Optional GitHub PAT for higher API rate limits when checking updates. |
 | `UPDATE_WEBHOOK_URL` / `UPDATE_WEBHOOK_TOKEN` | No | — | Optional external webhook/Watchtower endpoint for Docker update triggers (no Docker socket needed). |
-| `AUTHENTIK_CA_BUNDLE` | No | — | Custom CA certificate path for internal Authentik TLS verification. |
+| `AUTHENTIK_CA_BUNDLE` / `AUTHENTIK_TLS_VERIFY` | No | `true` | Custom CA certificate path (or `false` to disable) enforced across both Authentik API requests and OIDC login calls. |
 | `AUTHENTIK_CACHE_TTL` | No | `300` | Seconds to cache Authentik user lookups (with stale fallback on error). |
 | `SESSION_HTTPS_ONLY` | No | `true` | Enforce `Secure` flag on session cookies (`false` only for local HTTP dev). |
 | `SESSION_MAX_AGE` | No | `28800` | Session cookie lifetime in seconds (8 hours default). |
+| `SESSION_ROLE_REVALIDATE_SECONDS` / `SESSION_ROLE_GRACE_SECONDS` | No | `60` / `300` | Live Authentik group/active-status revalidation interval and fail-closed admin grace window for active sessions. |
 | `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik group names controlling portal roles. |
+| `FORWARDED_ALLOW_IPS` | Reverse Proxy | `127.0.0.1` | Comma-separated proxy IPs/CIDRs trusted by Uvicorn `--proxy-headers` (e.g., `127.0.0.1,172.16.0.0/12` in Docker so caller IPs/rate limits work accurately). |
 
 ---
 
@@ -331,18 +334,22 @@ server {
   {{#unless mobile}}<p>Desk contact only</p>{{/unless}}
   ```
 * **Domain-Wide Footers:** Configure a mandatory disclaimer in each domain's second editor. Footers append below any master or user signature (or render standalone if no main signature exists) and automatically stay off when a user override has the kill switch enabled.
-* **Hosted Images:** Upload logos under **Admin → Image Assets** and insert via **Insert Image** so outgoing messages use reliable HTTPS URLs instead of base64 data URIs.
+* **Hosted & Optional Inline CID Images:** Upload logos under **Admin → Image Assets** and insert via **Insert Image** so outgoing messages use reliable HTTPS URLs by default, or toggle **Embed Inline CID Logos** per domain to rewrite hosted asset images into `cid:` MIME attachments (`multipart/related`) for strict corporate mail clients. Images exceeding 512 KB individually (or 1 MB combined) stay as hosted URLs and are surfaced in **Admin → Dry-Run** diagnostics.
+* **Pre-Save Template Linter:** Click **Check Syntax** (or save templates) to automatically flag unclosed/mismatched `{{#if}}`/`{{#unless}}` blocks, stray `{{else}}` tags, and unrecognized `{{ variable }}` attribute names before publishing.
 
 ---
 
-## 🔄 Upgrading to v3.2.1
+## 🔄 Upgrading to v3.3.0
 
-1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema **v5** (`delegated_access`, `asset_domains`, `app_settings`, `local_profiles`, asset metadata/edit params, and extended indexes) without data loss.
-2. **Quill NBSP Template Normalization (`v3.2.1`):** Rich-text templates saved with HTML non-breaking spaces inside tokens (e.g., `{{&nbsp;first_name&nbsp;}}`) now render cleanly out of the box—existing database templates compile immediately without re-saving, and newly saved templates normalize tokens cleanly.
-3. **Local Fallback Profiles (Non-Authentik Delegated Mailboxes):** Delegated/role addresses verified as absent from Authentik automatically show a `Local` badge and **Edit Local Profile** modal even when `allow_overrides` is disabled on the domain. If an address is later created in Authentik, Authentik takes priority and the dormant local profile automatically deactivates. Delegated accounts that exist in Authentik hide the profile edit button to avoid confusion.
-4. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
-5. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
-6. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.2.1` (or `:latest`).
+1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema **v7** (`delegated_access`, `asset_domains`, `app_settings`, `local_profiles`, `embed_inline_images`, indexed `user_overrides.domain_name`, composite audit log index, and asset metadata) without data loss, including safe case-variant deduplication.
+2. **Strict CSP & Security Hardening:** UI templates use `@alpinejs/csp` (`script-src 'self'` with `'unsafe-eval'` removed) and `x-ignore`-isolated Quill editors with pre-insertion HTML sanitization. Sessions periodically revalidate Authentik group membership and active status (`SESSION_ROLE_REVALIDATE_SECONDS`), and optional Authentik webhook events (`POST /api/webhooks/authentik`) clear caches immediately. Always run Uvicorn with a single worker (`--workers 1`, default) alongside SQLite/in-memory rate limiters.
+3. **Audit Log Retention & Streaming Backups:** Configure optional automatic **Audit Log Retention (Days)** under **Admin → Branding & Settings** (`0` retains history indefinitely; non-zero prunes old entries during periodic maintenance ticks). Encrypted backup exports and archive uploads stream cleanly via temporary files to limit memory usage.
+4. **Rich Signatures for Attachment Emails & Inline CID Embedding:** Plain-text emails with attachments (`multipart/mixed`) upgrade cleanly to nested `multipart/alternative` (matching standalone plain-text upgrades), and domains can opt into inline CID image embedding in `opensigweave.lua` (`inline_cid_enabled = true`; copy the updated `rspamd/opensigweave.lua` to Mailcow and restart `rspamd-mailcow`).
+5. **Quill NBSP Template Normalization:** Rich-text templates saved with HTML non-breaking spaces inside tokens (e.g., `{{&nbsp;first_name&nbsp;}}`) render cleanly out of the box—existing database templates compile immediately without re-saving, and newly saved templates normalize tokens automatically.
+6. **Local Fallback Profiles (Non-Authentik Delegated Mailboxes):** Delegated/role addresses verified as absent from Authentik automatically show a `Local` badge and **Edit Local Profile** modal even when `allow_overrides` is disabled on the domain. If an address is later created in Authentik, Authentik takes priority and the dormant local profile automatically deactivates. Delegated accounts that exist in Authentik hide the profile edit button to avoid confusion.
+7. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, installs the symlink-hardened updater, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
+8. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
+9. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.3.0` (or `:latest`).
 
 ---
 

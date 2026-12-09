@@ -12,7 +12,7 @@ from database import Base, utc_now_iso
 
 logger = logging.getLogger("opensigweave.migrations")
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 7
 
 
 def _get_table_columns(conn: Connection, table_name: str) -> set[str]:
@@ -55,48 +55,58 @@ def _normalize_column_lowercase(
     select_cols = f"id, {column}" + (f", {prefer_truthy_col}" if prefer_truthy_col else "")
     rows = conn.execute(text(f"SELECT {select_cols} FROM {table} ORDER BY id ASC")).fetchall()
 
-    seen_targets: dict[str, int] = {}
+    grouped: dict[str, list[tuple[int, str, bool]]] = {}
     for row in rows:
         row_id = int(row[0])
         raw_val = str(row[1] or "")
         norm_val = raw_val.strip().lower()
         if not norm_val:
             continue
-
-        is_exact = raw_val == norm_val
         is_preferred = bool(row[2]) if prefer_truthy_col else False
-        if norm_val not in seen_targets:
-            seen_targets[norm_val] = row_id
-        elif is_exact or is_preferred:
-            existing_id = seen_targets[norm_val]
-            logger.warning(
-                "Duplicate case-insensitive value in %s.%s for %r (ids %s and %s); keeping id %s.",
-                table,
-                column,
-                norm_val,
-                existing_id,
-                row_id,
-                existing_id,
-            )
+        grouped.setdefault(norm_val, []).append((row_id, raw_val, is_preferred))
 
-    for row in rows:
-        row_id = int(row[0])
-        raw_val = str(row[1] or "")
-        norm_val = raw_val.strip().lower()
-        if not norm_val or raw_val == norm_val:
+    for norm_val, group_rows in grouped.items():
+        exact_rows = [r for r in group_rows if r[1] == norm_val]
+        if exact_rows:
+            winner_id, _winner_raw, winner_pref = exact_rows[0]
+            if prefer_truthy_col and not winner_pref and any(r[2] for r in group_rows):
+                conn.execute(
+                    text(f"UPDATE {table} SET {prefer_truthy_col} = 1 WHERE id = :id"),
+                    {"id": winner_id},
+                )
+            for row_id, raw_val, _pref in group_rows:
+                if row_id != winner_id:
+                    logger.warning(
+                        "Skipping lowercase normalization for colliding %s.%s row id=%s (%r); exact row id=%s already exists.",
+                        table,
+                        column,
+                        row_id,
+                        raw_val,
+                        winner_id,
+                    )
             continue
-        if seen_targets.get(norm_val) == row_id:
-            conn.execute(
-                text(f"UPDATE {table} SET {column} = :norm WHERE id = :id"),
-                {"norm": norm_val, "id": row_id},
-            )
+
+        if prefer_truthy_col:
+            preferred = [r for r in group_rows if r[2]]
+            winner_id, winner_raw, _ = preferred[0] if preferred else group_rows[0]
         else:
-            logger.warning(
-                "Skipping lowercase normalization for colliding %s row id=%s (%r).",
-                table,
-                row_id,
-                raw_val,
-            )
+            winner_id, winner_raw, _ = group_rows[0]
+
+        conn.execute(
+            text(f"UPDATE {table} SET {column} = :norm WHERE id = :id"),
+            {"norm": norm_val, "id": winner_id},
+        )
+        for row_id, raw_val, _pref in group_rows:
+            if row_id != winner_id:
+                logger.warning(
+                    "Skipping lowercase normalization for colliding %s.%s row id=%s (%r); kept normalized id=%s (%r).",
+                    table,
+                    column,
+                    row_id,
+                    raw_val,
+                    winner_id,
+                    winner_raw,
+                )
 
 
 def _migration_3_normalize_lowercase(conn: Connection) -> None:
@@ -181,12 +191,39 @@ def _migration_5_add_local_profiles(conn: Connection) -> None:
     conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_local_profiles_email ON local_profiles (email)"))
 
 
+def _migration_6_add_embed_inline_images(conn: Connection) -> None:
+    """Add per-domain inline CID image embedding toggle column."""
+    cols = _get_table_columns(conn, "domains")
+    if "embed_inline_images" not in cols:
+        conn.execute(text("ALTER TABLE domains ADD COLUMN embed_inline_images BOOLEAN NOT NULL DEFAULT 0"))
+
+
+def _migration_7_add_override_domain_and_indexes(conn: Connection) -> None:
+    """Add indexed user_overrides.domain_name and composite audit_logs index."""
+    override_cols = _get_table_columns(conn, "user_overrides")
+    if "domain_name" not in override_cols:
+        conn.execute(text("ALTER TABLE user_overrides ADD COLUMN domain_name TEXT NOT NULL DEFAULT ''"))
+    conn.execute(
+        text(
+            """
+            UPDATE user_overrides
+            SET domain_name = lower(substr(user_email, instr(user_email, '@') + 1))
+            WHERE instr(user_email, '@') > 0 AND (domain_name = '' OR domain_name IS NULL)
+            """
+        )
+    )
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_user_overrides_domain_name ON user_overrides (domain_name)"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_audit_logs_domain_id ON audit_logs (domain_name, id DESC)"))
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Connection], None]]] = [
     (1, "ensure_v2_columns", _migration_1_ensure_v2_columns),
     (2, "add_footer_custom_attrs_admin_override", _migration_2_add_footer_custom_attrs_admin_override),
     (3, "normalize_lowercase_domains_and_emails", _migration_3_normalize_lowercase),
     (4, "add_rbac_scoped_assets_settings_and_audit_domain", _migration_4_v3_1_schema),
     (5, "add_local_profiles", _migration_5_add_local_profiles),
+    (6, "add_embed_inline_images", _migration_6_add_embed_inline_images),
+    (7, "add_override_domain_and_indexes", _migration_7_add_override_domain_and_indexes),
 ]
 
 

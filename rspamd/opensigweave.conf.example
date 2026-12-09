@@ -15,4 +15,5 @@ opensigweave {
     timeout = 3.0;
     max_message_size = 15728640; # 15 MB
     cache_ttl = 30; # seconds (0 disables per-worker cache)
+    inline_cid_enabled = true; # Embed hosted logos inline via multipart/related CID when domain enables it
 }

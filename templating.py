@@ -2,18 +2,45 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import re
+import threading
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import Any, Optional, Union
+from pathlib import Path
+from typing import Any, Iterable, Optional, Union
+from urllib.parse import urlparse
+
+from cachetools import LRUCache
 
 from database import DomainDB, UserOverrideDB
-from security import TEMPLATE_TOKEN_WS, is_effectively_empty_html, sanitize_signature_html
+from security import (
+    RESERVED_TEMPLATE_KEYS,
+    TEMPLATE_TOKEN_WS,
+    is_effectively_empty_html,
+    is_safe_asset_filename,
+    normalize_template_tokens,
+    sanitize_signature_html,
+)
 
 _TOKEN_RE = re.compile(
     rf"\{{\{{{TEMPLATE_TOKEN_WS}*(?:#(if|unless){TEMPLATE_TOKEN_WS}+((?:attr\.)?[a-zA-Z0-9_]+)|(else)|/(if|unless)|((?:attr\.)?[a-zA-Z0-9_]+)){TEMPLATE_TOKEN_WS}*\}}\}}"
 )
+_ANY_MUSTACHE_RE = re.compile(r"\{\{[^{}]*\}\}|\{\{|\}\}", re.DOTALL)
+_CID_B64_LOCK = threading.Lock()
+_CID_B64_CACHE: LRUCache[tuple[str, int, int], str] = LRUCache(maxsize=128)
+_IMG_TAG_RE = re.compile(r"""<img\b(?P<attrs>(?:"[^"]*"|'[^']*'|[^>"'])*)/?>""", re.IGNORECASE)
+_IMG_SRC_ATTR_RE = re.compile(r"""(?P<prefix>\bsrc\s*=\s*)(?P<q>["'])(?P<val>[^"']*)(?P=q)""", re.IGNORECASE)
+_ASSET_PATH_RE = re.compile(r"^/assets/([a-f0-9]{32}\.(?:png|jpg|jpeg|gif|webp))(?:[?#].*)?$", re.IGNORECASE)
+
+_CID_MEDIA_TYPES: dict[str, str] = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+}
 
 
 @dataclass
@@ -356,3 +383,251 @@ def compile_signature_bundle(
         variables=variables,
         base_source=source,
     )
+
+
+def lint_template_html(
+    raw_html: str,
+    *,
+    allowed_custom_keys: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Validate template syntax (balanced conditionals, valid directives) and check attribute keys."""
+    if not raw_html:
+        return {"ok": True, "has_errors": False, "has_warnings": False, "errors": [], "warnings": []}
+
+    normalized = normalize_template_tokens(raw_html)
+    known_keys = set(RESERVED_TEMPLATE_KEYS) | {str(k).strip() for k in allowed_custom_keys if str(k).strip()}
+
+    errors: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    warned_keys: set[str] = set()
+    stack: list[dict[str, Any]] = []
+
+    def _check_attr_key(raw_key: str, token_text: str) -> None:
+        base_key = raw_key[5:] if raw_key.startswith("attr.") else raw_key
+        if base_key not in known_keys and base_key not in warned_keys:
+            warned_keys.add(base_key)
+            warnings.append(
+                {
+                    "code": "unknown_attribute",
+                    "key": base_key,
+                    "token": token_text,
+                    "message": f"Unknown attribute '{raw_key}' in {token_text} (not a built-in variable or configured custom attribute).",
+                }
+            )
+
+    for m in _ANY_MUSTACHE_RE.finditer(normalized):
+        chunk = m.group(0)
+        if chunk in {"{{", "}}"}:
+            errors.append(
+                {
+                    "code": "malformed_tag",
+                    "token": chunk,
+                    "message": f"Unmatched '{chunk}' delimiter near character {m.start() + 1}.",
+                }
+            )
+            continue
+
+        tok_match = _TOKEN_RE.fullmatch(chunk)
+        if not tok_match:
+            errors.append(
+                {
+                    "code": "malformed_tag",
+                    "token": chunk,
+                    "message": f"Malformed template directive {chunk}.",
+                }
+            )
+            continue
+
+        open_kind, open_key, else_kw, close_kind, var_key = tok_match.groups()
+        if open_kind and open_key:
+            _check_attr_key(open_key, chunk)
+            stack.append({"kind": open_kind, "key": open_key, "raw": chunk, "in_else": False})
+        elif else_kw:
+            if not stack:
+                errors.append(
+                    {
+                        "code": "unexpected_else",
+                        "token": chunk,
+                        "message": f"Unexpected {chunk} without an open {{#if}} or {{#unless}} block.",
+                    }
+                )
+            elif stack[-1]["in_else"]:
+                errors.append(
+                    {
+                        "code": "duplicate_else",
+                        "token": chunk,
+                        "message": f"Duplicate {chunk} inside {stack[-1]['raw']}.",
+                    }
+                )
+            else:
+                stack[-1]["in_else"] = True
+        elif close_kind:
+            if not stack:
+                errors.append(
+                    {
+                        "code": "unexpected_close",
+                        "token": chunk,
+                        "message": f"Closing tag {chunk} has no matching opening block.",
+                    }
+                )
+            elif stack[-1]["kind"] != close_kind:
+                top = stack[-1]
+                errors.append(
+                    {
+                        "code": "mismatched_close",
+                        "token": chunk,
+                        "message": f"Mismatched closing tag {chunk} for opening {top['raw']} (expected {{{{/{top['kind']}}}}}),",
+                    }
+                )
+                # Keep checking without corrupting outer stack when possible
+                if any(f["kind"] == close_kind for f in stack):
+                    while stack and stack[-1]["kind"] != close_kind:
+                        unclosed = stack.pop()
+                        errors.append(
+                            {
+                                "code": "unclosed_block",
+                                "token": unclosed["raw"],
+                                "message": f"Unclosed {unclosed['raw']} block (missing {{{{/{unclosed['kind']}}}}}),",
+                            }
+                        )
+                    if stack:
+                        stack.pop()
+            else:
+                stack.pop()
+        elif var_key:
+            _check_attr_key(var_key, chunk)
+
+    for unclosed in stack:
+        errors.append(
+            {
+                "code": "unclosed_block",
+                "token": unclosed["raw"],
+                "message": f"Unclosed {unclosed['raw']} block (missing {{{{/{unclosed['kind']}}}}}),",
+            }
+        )
+
+    for item in errors:
+        item["message"] = item["message"].rstrip(",") + ("." if not item["message"].endswith(".") else "")
+
+    return {
+        "ok": not errors and not warnings,
+        "has_errors": bool(errors),
+        "has_warnings": bool(warnings),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def extract_and_rewrite_cid_images(
+    html_str: str,
+    assets_dir: Path,
+    *,
+    app_base_url: str = "",
+    max_image_bytes: int = 512 * 1024,
+    max_total_bytes: int = 1024 * 1024,
+    skipped_out: Optional[list[dict[str, Any]]] = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Rewrite hosted OpenSigWeave asset <img> URLs to cid: references and return base64 attachments."""
+    if not html_str or "<img" not in html_str.lower():
+        return html_str, []
+
+    assets_root = assets_dir.resolve()
+    expected_netloc = urlparse(app_base_url).netloc.lower() if app_base_url else ""
+    cid_by_filename: dict[str, dict[str, str]] = {}
+    ordered_images: list[dict[str, str]] = []
+    skipped_seen: set[str] = set()
+    total_bytes = 0
+
+    def _record_skip(fname: str, reason: str, size_bytes: int = 0) -> None:
+        if skipped_out is None or fname in skipped_seen:
+            return
+        skipped_seen.add(fname)
+        skipped_out.append({"filename": fname, "reason": reason, "size_bytes": int(size_bytes)})
+
+    def _extract_local_asset_filename(raw_src: str) -> Optional[str]:
+        candidate = html.unescape((raw_src or "").strip())
+        if not candidate:
+            return None
+        if candidate.startswith("/assets/"):
+            m = _ASSET_PATH_RE.match(candidate)
+            return m.group(1).lower() if m else None
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return None
+        if not expected_netloc or parsed.netloc.lower() != expected_netloc:
+            return None
+        m = _ASSET_PATH_RE.match(parsed.path or "")
+        return m.group(1).lower() if m else None
+
+    def _rewrite_img_tag(tag_match: re.Match[str]) -> str:
+        nonlocal total_bytes
+        attrs = tag_match.group("attrs") or ""
+        src_match = _IMG_SRC_ATTR_RE.search(attrs)
+        if not src_match:
+            return tag_match.group(0)
+
+        fname = _extract_local_asset_filename(src_match.group("val"))
+        if not fname or not is_safe_asset_filename(fname):
+            return tag_match.group(0)
+
+        entry = cid_by_filename.get(fname)
+        if entry is None:
+            file_path = (assets_root / fname).resolve()
+            if assets_root not in file_path.parents or not file_path.is_file():
+                _record_skip(fname, "missing", 0)
+                return tag_match.group(0)
+            try:
+                st = file_path.stat()
+            except OSError:
+                _record_skip(fname, "read_error", 0)
+                return tag_match.group(0)
+
+            file_size = int(st.st_size)
+            if file_size <= 0:
+                _record_skip(fname, "empty", file_size)
+                return tag_match.group(0)
+            if file_size > max_image_bytes:
+                _record_skip(fname, "exceeds_per_image_limit", file_size)
+                return tag_match.group(0)
+            if (total_bytes + file_size) > max_total_bytes:
+                _record_skip(fname, "exceeds_total_limit", file_size)
+                return tag_match.group(0)
+
+            cache_key = (str(file_path), int(st.st_mtime_ns), file_size)
+            with _CID_B64_LOCK:
+                b64_data = _CID_B64_CACHE.get(cache_key)
+            if b64_data is None:
+                try:
+                    raw_bytes = file_path.read_bytes()
+                except OSError:
+                    _record_skip(fname, "read_error", file_size)
+                    return tag_match.group(0)
+                if not raw_bytes or len(raw_bytes) > max_image_bytes or (total_bytes + len(raw_bytes)) > max_total_bytes:
+                    _record_skip(fname, "exceeds_total_limit", len(raw_bytes))
+                    return tag_match.group(0)
+                b64_data = base64.b64encode(raw_bytes).decode("ascii")
+                with _CID_B64_LOCK:
+                    _CID_B64_CACHE[cache_key] = b64_data
+
+            ext = fname.rsplit(".", 1)[-1].lower()
+            stem = fname.rsplit(".", 1)[0]
+            content_type = _CID_MEDIA_TYPES.get(ext, "application/octet-stream")
+            entry = {
+                "cid": f"osw-{stem}@opensigweave.cid",
+                "filename": fname,
+                "content_type": content_type,
+                "data_base64": b64_data,
+            }
+            cid_by_filename[fname] = entry
+            ordered_images.append(entry)
+            total_bytes += file_size
+
+        new_attrs = (
+            attrs[: src_match.start("val")]
+            + f"cid:{entry['cid']}"
+            + attrs[src_match.end("val") :]
+        )
+        return f"<img{new_attrs}>"
+
+    rewritten = _IMG_TAG_RE.sub(_rewrite_img_tag, html_str)
+    return rewritten, ordered_images

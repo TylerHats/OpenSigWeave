@@ -45,9 +45,37 @@ sed "s|/var/lib/opensigweave/update-request.json|${DATA_DIR}/update-request.json
     "${SCRIPT_DIR}/opensigweave-updater.path" >/etc/systemd/system/opensigweave-updater.path
 install -m 644 -o root -g root "${SCRIPT_DIR}/opensigweave-updater.service" /etc/systemd/system/opensigweave-updater.service
 
-mkdir -p "${DATA_DIR}/assets" "${DATA_DIR}/backups" "${BRANDING_DIR}"
-chown -R "${APP_USER}:${APP_USER}" "${DATA_DIR}" "${BRANDING_DIR}"
-chmod 750 "${DATA_DIR}" "${BRANDING_DIR}"
+PY_BIN="${APP_DIR}/venv/bin/python"
+if [[ ! -x "$PY_BIN" ]]; then
+    PY_BIN="python3"
+fi
+
+"$PY_BIN" - "$APP_USER" "${DATA_DIR}" "${DATA_DIR}/assets" "${DATA_DIR}/backups" "${BRANDING_DIR}" <<'PY'
+import os, pwd, stat, sys
+
+app_user = sys.argv[1]
+dirs = sys.argv[2:]
+try:
+    pw = pwd.getpwnam(app_user)
+    uid, gid = pw.pw_uid, pw.pw_gid
+except KeyError:
+    uid, gid = 0, 0
+
+for path in dirs:
+    abs_path = os.path.abspath(path)
+    if os.path.islink(abs_path):
+        raise RuntimeError(f"Refusing symlink directory path: {abs_path}")
+    os.makedirs(abs_path, mode=0o750, exist_ok=True)
+    fd = os.open(abs_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"Expected directory at {abs_path}")
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o750)
+    finally:
+        os.close(fd)
+PY
 
 # Ensure hardened main service sandbox grants R/W access to DATA_DIR and BRANDING_DIR
 DROPIN_DIR="/etc/systemd/system/${SERVICE_NAME}.service.d"
@@ -59,28 +87,51 @@ Environment="PATH=${APP_DIR}/venv/bin:/usr/local/bin:/usr/bin:/bin"
 EOF
 chmod 644 "${DROPIN_DIR}/10-branding-rw.conf"
 
-PY_BIN="${APP_DIR}/venv/bin/python"
-if [[ ! -x "$PY_BIN" ]]; then
-    PY_BIN="python3"
-fi
-
 "$PY_BIN" - "${DATA_DIR}/updater-capabilities.json" "${AUTO_UPDATE_RSPAMD_LUA}" "${APP_USER}" <<'PY'
-import json, os, pwd, sys
+import json, os, pwd, secrets, sys
 from datetime import datetime, timezone
+
 cap_file, auto_lua, app_user = sys.argv[1:4]
+parent_dir = os.path.dirname(os.path.abspath(cap_file))
+base_name = os.path.basename(cap_file)
 payload = {
     "updater_installed": True,
     "auto_lua_enabled": auto_lua.strip().lower() in {"1", "true", "yes", "on"},
     "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
-with open(cap_file, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-os.chmod(cap_file, 0o644)
+encoded = json.dumps(payload, indent=2).encode("utf-8")
+
+gid = 0
 try:
-    pw = pwd.getpwnam(app_user)
-    os.chown(cap_file, pw.pw_uid, pw.pw_gid)
+    gid = pwd.getpwnam(app_user).pw_gid
 except KeyError:
     pass
+
+dir_fd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+tmp_name = f".{base_name}.{secrets.token_hex(16)}.tmp"
+created = False
+try:
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+    created = True
+    try:
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        os.fchmod(fd, 0o644)
+        os.fchown(fd, 0, gid)
+    finally:
+        os.close(fd)
+    os.replace(tmp_name, base_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    created = False
+finally:
+    if created:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+    os.close(dir_fd)
 PY
 
 systemctl daemon-reload

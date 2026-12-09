@@ -8,7 +8,8 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
 
 ## Available Tags
 
-* `tylerhats/opensigweave:latest` — Latest stable release
+* `tylerhats/opensigweave:latest` — Latest stable release (`v3.3.0`)
+* `tylerhats/opensigweave:v3.3.0` — Pinned v3.3.0 release
 * `tylerhats/opensigweave:v3.2.1` — Pinned v3.2.1 release
 * `tylerhats/opensigweave:v3.2.0` — Pinned v3.2.0 release
 * `tylerhats/opensigweave:v3.1.1` — Pinned v3.1.1 release
@@ -109,9 +110,21 @@ docker run -d \
 | `AUTHENTIK_SLUG` | Yes | — | Authentik application slug. |
 | `CLIENT_ID` / `CLIENT_SECRET` | Yes | — | OIDC application credentials. |
 | `AUTHENTIK_API_TOKEN` | Recommended | — | Read-only service account token (`authentik_core.view_user`), or set encrypted via the UI when omitted from `.env`. |
+| `AUTHENTIK_WEBHOOK_SECRET` | Optional | — | Shared Bearer / `X-Webhook-Secret` token for `POST /api/webhooks/authentik` cache & role invalidation (or configure encrypted via UI). |
+| `AUTHENTIK_CA_BUNDLE` / `AUTHENTIK_TLS_VERIFY` | No | `true` | Custom CA certificate path (or `false` to disable) enforced across both Authentik API lookups and OIDC calls. |
 | `AUTHENTIK_CACHE_TTL` | No | `300` | Authentik attribute cache TTL in seconds. |
 | `SESSION_HTTPS_ONLY` | No | `true` | Set `false` only for local non-HTTPS testing. |
+| `SESSION_ROLE_REVALIDATE_SECONDS` / `SESSION_ROLE_GRACE_SECONDS` | No | `60` / `300` | Live Authentik role/active revalidation interval and fail-closed admin grace window. |
 | `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik groups governing portal access. |
+| `FORWARDED_ALLOW_IPS` | Reverse Proxy | `127.0.0.1` | Trusted proxy IPs/CIDRs for Uvicorn `--proxy-headers` (e.g., `127.0.0.1,172.16.0.0/12` on Docker bridges; run `--workers 1`). |
+
+---
+
+## Highlights in v3.3.0
+
+* **Strict CSP & Security Hardening:** Migrated UI bindings to `@alpinejs/csp` (`script-src 'self'` without `'unsafe-eval'`), isolated Quill editors with `x-ignore` + `DOMParser` sanitization, added live Authentik role revocation + webhook cache invalidation (`POST /api/webhooks/authentik`), and hardened backup manifest & quota checks (counting immutable `orig_*` originals + throttling `/edit`).
+* **Rich Signatures & Inline CID Embedding:** Plain-text attachment emails (`multipart/mixed`) upgrade cleanly to nested `multipart/alternative`, and domains can opt into inline CID logo embedding (`cid:` attachments via `opensigweave.lua`) with Dry-Run diagnostics.
+* **Template Linter & Streaming Operations:** Pre-save template syntax/variable linter catches unclosed `{{#if}}` blocks and unknown attributes, streaming backup export/restore avoids full-archive buffering, configurable audit log retention prunes old logs on schedule ticks, and schema migrations upgrade cleanly to **v7**.
 
 ---
 
@@ -119,7 +132,7 @@ docker run -d \
 
 OpenSigWeave includes a companion Rspamd Lua plugin (`rspamd/opensigweave.lua`) and example configuration (`rspamd/opensigweave.conf.example`) for Mailcow.
 
-For full setup guides (Nginx reverse proxy, Authentik configuration, Mailcow Rspamd Lua setup, conditional template syntax, and upgrading from v2.x), visit the GitHub repository:
+For full setup guides (Nginx reverse proxy, Authentik configuration, Mailcow Rspamd Lua setup, conditional template syntax, and upgrading from v2.x/v3.x), visit the GitHub repository:
 
 * [GitHub Repository & Full Documentation](https://github.com/TylerHats/OpenSigWeave)
-* [Release v3.2.1 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.2.1)
+* [Release v3.3.0 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.0)

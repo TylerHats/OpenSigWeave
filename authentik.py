@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -102,14 +103,19 @@ class AuthentikClient:
         self._settings = settings
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
-            verify=settings.authentik_tls_verify,
+            verify=settings.build_authentik_httpx_verify(),
             timeout=httpx.Timeout(3.5, connect=2.0),
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
         )
         ttl = max(settings.authentik_cache_ttl, 1)
         self._cache_enabled = settings.authentik_cache_ttl > 0
         self._cache: TTLCache[str, Optional[dict[str, Any]]] = TTLCache(maxsize=2048, ttl=ttl)
-        self._stale_cache: dict[str, dict[str, Any]] = {}
+        self._stale_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=2048, ttl=86400)
+        self._role_invalidated_at: TTLCache[str, float] = TTLCache(
+            maxsize=4096,
+            ttl=max(int(getattr(settings, "session_max_age", 28800) or 28800), 86400),
+        )
+        self._global_role_invalidated_at: float = 0.0
         self._runtime_token: str = ""
 
     @property
@@ -124,6 +130,8 @@ class AuthentikClient:
         self._runtime_token = (token or "").strip()
         self._cache.clear()
         self._stale_cache.clear()
+        self._role_invalidated_at.clear()
+        self._global_role_invalidated_at = 0.0
 
     @property
     def cache_size(self) -> int:
@@ -133,12 +141,32 @@ class AuthentikClient:
         if self._owns_client:
             await self._client.aclose()
 
-    def invalidate(self, email: str) -> None:
+    def invalidate(self, email: str, *, mark_role: bool = False) -> None:
         try:
             key = normalize_email(email)
         except ValueError:
             key = email.strip().lower()
         self._cache.pop(key, None)
+        if mark_role and key:
+            self._stale_cache.pop(key, None)
+            self._role_invalidated_at[key] = time.time()
+
+    def invalidate_all(self, *, mark_roles: bool = False) -> None:
+        self._cache.clear()
+        if mark_roles:
+            self._stale_cache.clear()
+            self._global_role_invalidated_at = time.time()
+
+    def get_role_invalidated_at(self, email: str, *, persisted_global_epoch: float = 0.0) -> float:
+        try:
+            key = normalize_email(email)
+        except ValueError:
+            key = (email or "").strip().lower()
+        return max(
+            self._global_role_invalidated_at,
+            float(persisted_global_epoch or 0.0),
+            float(self._role_invalidated_at.get(key, 0.0)),
+        )
 
     async def fetch_user(self, email: str, *, bypass_cache: bool = False) -> AuthentikLookupResult:
         norm_email = normalize_email(email)
@@ -188,6 +216,7 @@ class AuthentikClient:
                             "email": candidate_email,
                             "attributes": candidate.get("attributes") if isinstance(candidate.get("attributes"), dict) else {},
                             "groups": parsed_groups,
+                            "is_active": bool(candidate.get("is_active", True)),
                         }
                         break
 
@@ -196,6 +225,7 @@ class AuthentikClient:
             if matched_user is not None:
                 self._stale_cache[norm_email] = matched_user
                 return AuthentikLookupResult(user_data=matched_user, status="live")
+            self._stale_cache.pop(norm_email, None)
             return AuthentikLookupResult(user_data=None, status="not_found")
         except Exception as exc:
             logger.warning("Authentik user lookup request failed: %s", exc.__class__.__name__)

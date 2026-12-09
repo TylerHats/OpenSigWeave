@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
@@ -11,7 +12,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.3.0"
 GITHUB_REPO = "TylerHats/OpenSigWeave"
 MIN_SECRET_KEY_LENGTH = 32
 _BASE_DIR = Path(__file__).resolve().parent
@@ -72,6 +73,9 @@ class Settings:
     github_token: str = ""
     update_webhook_url: str = ""
     update_webhook_token: str = ""
+    authentik_webhook_secret: str = ""
+    session_role_revalidate_seconds: int = 60
+    session_role_grace_seconds: int = 300
     max_html_bytes: int = 100_000
     max_asset_bytes: int = 10 * 1024 * 1024
     max_backup_upload_bytes: int = 250 * 1024 * 1024
@@ -87,6 +91,17 @@ class Settings:
     def authentik_tls_verify(self) -> Union[bool, str]:
         """Return CA bundle path or boolean TLS verification flag."""
         if self.authentik_ca_bundle:
+            return self.authentik_ca_bundle
+        return self.authentik_tls_verify_flag
+
+    def build_authentik_httpx_verify(self) -> Union[bool, str, ssl.SSLContext]:
+        """Build httpx/Authlib-compatible TLS verify target supporting CA file/directory."""
+        if self.authentik_ca_bundle:
+            ca_path = Path(self.authentik_ca_bundle)
+            if ca_path.is_file():
+                return ssl.create_default_context(cafile=str(ca_path))
+            if ca_path.is_dir():
+                return ssl.create_default_context(capath=str(ca_path))
             return self.authentik_ca_bundle
         return self.authentik_tls_verify_flag
 
@@ -147,4 +162,7 @@ def get_settings(*, validate_secret: bool = True) -> Settings:
         github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
         update_webhook_url=os.environ.get("UPDATE_WEBHOOK_URL", "").strip(),
         update_webhook_token=os.environ.get("UPDATE_WEBHOOK_TOKEN", "").strip(),
+        authentik_webhook_secret=os.environ.get("AUTHENTIK_WEBHOOK_SECRET", "").strip(),
+        session_role_revalidate_seconds=_parse_int(os.environ.get("SESSION_ROLE_REVALIDATE_SECONDS"), 60, minimum=0),
+        session_role_grace_seconds=_parse_int(os.environ.get("SESSION_ROLE_GRACE_SECONDS"), 300, minimum=0),
     )

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import shutil
+import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -25,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 from starlette.middleware.sessions import SessionMiddleware
 
 from authentik import AuthentikClient, extract_template_variables
@@ -32,7 +37,9 @@ from backups import (
     ALLOWED_BRANDING_FILES,
     MIN_PASSPHRASE_LENGTH,
     create_backup_archive,
+    create_backup_archive_to_file,
     encrypt_backup_bytes,
+    encrypt_backup_file,
     inspect_backup_archive,
     is_branding_dir_writable,
     list_stored_backups,
@@ -55,6 +62,7 @@ from database import (
     create_db_engine,
     create_session_factory,
     get_app_settings,
+    invalidate_app_settings_cache,
     parse_custom_attributes,
     parse_local_profile_custom_attrs,
     serialize_domain,
@@ -66,11 +74,11 @@ from database import (
     utc_now_iso,
 )
 from images import (
-    apply_image_edits,
     atomic_write_bytes,
     convert_branding_favicon,
     convert_branding_logo,
     process_uploaded_image,
+    render_image_edits,
 )
 from migrations import run_migrations
 from security import (
@@ -83,7 +91,6 @@ from security import (
     encrypt_app_secret,
     ensure_csrf_token,
     escape_like_pattern,
-    get_session_user,
     is_effectively_empty_html,
     is_safe_asset_filename,
     is_safe_backup_filename,
@@ -92,6 +99,7 @@ from security import (
     normalize_email,
     require_global_admin,
     require_portal_user,
+    revalidate_session_user,
     sanitize_signature_html,
     strip_plus_address,
     validate_custom_attributes,
@@ -101,7 +109,13 @@ from security import (
     verify_engine_key,
     verify_origin_and_csrf_value,
 )
-from templating import compile_signature_bundle, render_combined_parts, select_delivery_templates
+from templating import (
+    compile_signature_bundle,
+    extract_and_rewrite_cid_images,
+    lint_template_html,
+    render_combined_parts,
+    select_delivery_templates,
+)
 from updates import (
     UpdaterStatusCache,
     queue_bare_metal_update,
@@ -125,6 +139,7 @@ ASSET_MEDIA_TYPES: dict[str, str] = {
 }
 
 MAX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024  # 1 GB ceiling for configured quota settings
+_ASSET_FILENAME_REF_RE = re.compile(r"\b([a-f0-9]{32}\.(?:png|jpg|jpeg|gif|webp))\b", re.IGNORECASE)
 
 
 class CustomAttributePayload(BaseModel):
@@ -148,6 +163,15 @@ class DomainUpdate(BaseModel):
     footer_enabled: bool = False
     footer_html: str = ""
     custom_attributes: list[CustomAttributePayload] = Field(default_factory=list)
+    embed_inline_images: bool = False
+
+
+class LintTemplateRequest(BaseModel):
+    template_html: str = ""
+    footer_html: str = ""
+    footer_enabled: bool = False
+    domain_name: Optional[str] = None
+    custom_attributes: Optional[list[CustomAttributePayload]] = None
 
 
 class OverrideUpdate(BaseModel):
@@ -202,6 +226,7 @@ class GlobalSettingsPayload(BaseModel):
     plus_address_handling_enabled: bool = False
     plus_address_fallback_override: bool = True
     plus_address_preserve_tag_in_email_var: bool = False
+    audit_log_retention_days: int = 0
 
 
 class DelegatedUserPayload(BaseModel):
@@ -278,6 +303,10 @@ class UpdateApplyPayload(BaseModel):
 
 class AuthentikTokenPayload(BaseModel):
     token: str = ""
+
+
+class AuthentikWebhookSecretPayload(BaseModel):
+    secret: str = ""
 
 
 class AuthentikTestPayload(BaseModel):
@@ -587,9 +616,16 @@ def _quota_limits_from_settings(cfg: dict[str, str]) -> dict[str, int]:
     }
 
 
+def _asset_total_disk_bytes(size_bytes: int, original_size_bytes: int, original_filename: str) -> int:
+    total = int(size_bytes or 0)
+    if original_filename:
+        total += int(original_size_bytes or 0)
+    return total
+
+
 def _personal_quota_usage(db: Session, owner_email: str) -> tuple[int, int]:
     rows = (
-        db.query(AssetDB.size_bytes)
+        db.query(AssetDB.size_bytes, AssetDB.original_size_bytes, AssetDB.original_filename)
         .filter(
             AssetDB.scope == "personal",
             AssetDB.owner_email == owner_email,
@@ -597,12 +633,12 @@ def _personal_quota_usage(db: Session, owner_email: str) -> tuple[int, int]:
         )
         .all()
     )
-    return len(rows), sum(int(r[0] or 0) for r in rows)
+    return len(rows), sum(_asset_total_disk_bytes(r[0], r[1], r[2]) for r in rows)
 
 
 def _domain_quota_usage(db: Session, domain_id: int) -> tuple[int, int]:
     rows = (
-        db.query(AssetDB.size_bytes)
+        db.query(AssetDB.size_bytes, AssetDB.original_size_bytes, AssetDB.original_filename)
         .filter(
             AssetDB.scope == "domain",
             AssetDB.domain_id == domain_id,
@@ -610,7 +646,7 @@ def _domain_quota_usage(db: Session, domain_id: int) -> tuple[int, int]:
         )
         .all()
     )
-    return len(rows), sum(int(r[0] or 0) for r in rows)
+    return len(rows), sum(_asset_total_disk_bytes(r[0], r[1], r[2]) for r in rows)
 
 
 def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
@@ -628,17 +664,22 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             server_metadata_url=f"{settings.authentik_url}/application/o/{settings.authentik_slug}/.well-known/openid-configuration",
             client_id=settings.client_id,
             client_secret=settings.client_secret,
-            client_kwargs={"scope": "openid email profile attributes"},
+            client_kwargs={
+                "scope": "openid email profile attributes",
+                "verify": settings.build_authentik_httpx_verify(),
+            },
         )
 
     templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
-    def _hydrate_runtime_authentik_token(db: Session, ak_client: AuthentikClient) -> None:
-        if settings.authentik_api_token:
-            return
+    def _hydrate_runtime_secrets(db: Session, ak_client: AuthentikClient, app_state: Any) -> None:
         cfg = get_app_settings(db)
-        plain = decrypt_app_secret(cfg.get("authentik_api_token_enc", ""), settings.secret_key)
-        ak_client.set_runtime_token(plain)
+        if not settings.authentik_api_token:
+            plain_token = decrypt_app_secret(cfg.get("authentik_api_token_enc", ""), settings.secret_key)
+            ak_client.set_runtime_token(plain_token)
+        if not settings.authentik_webhook_secret:
+            plain_wh = decrypt_app_secret(cfg.get("authentik_webhook_secret_enc", ""), settings.secret_key)
+            app_state.runtime_webhook_secret = plain_wh
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -646,9 +687,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         settings.assets_dir.mkdir(parents=True, exist_ok=True)
         settings.backups_dir.mkdir(parents=True, exist_ok=True)
         run_migrations(db_engine)
+        invalidate_app_settings_cache(db_engine)
         ak_client = AuthentikClient(settings)
+        application.state.runtime_webhook_secret = ""
         with session_local() as init_db:
-            _hydrate_runtime_authentik_token(init_db, ak_client)
+            _hydrate_runtime_secrets(init_db, ak_client, application.state)
         application.state.authentik_client = ak_client
         application.state.rate_limiter = SlidingWindowRateLimiter()
         scheduler_task = asyncio.create_task(run_backup_scheduler_loop(settings, db_engine))
@@ -659,7 +702,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             scheduler_task.cancel()
             with suppress(asyncio.CancelledError):
                 await scheduler_task
+            await updater_cache.close()
             await application.state.authentik_client.close()
+            invalidate_app_settings_cache(db_engine)
             db_engine.dispose()
 
     application = FastAPI(
@@ -677,6 +722,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     application.state.branding_cache = branding_cache
     application.state.updater_cache = updater_cache
     application.state.templates = templates
+    application.state.runtime_webhook_secret = ""
 
     application.add_middleware(
         SessionMiddleware,
@@ -689,7 +735,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     form_action_sources = f"'self' {settings.authentik_url}".strip() if settings.authentik_url else "'self'"
     csp_policy = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-eval'; "
+        "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' https: data: blob:; "
         "font-src 'self' data:; "
@@ -939,25 +985,29 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         return FileResponse(path, media_type="image/x-icon", headers={"Cache-Control": "no-cache"})
 
     @application.get("/assets/{filename}")
-    def get_hosted_asset(filename: str):
+    def get_hosted_asset(request: Request, filename: str):
         # Note: Only active filenames are served publicly; orig_* originals are NEVER exposed here.
         if not is_safe_asset_filename(filename):
             raise HTTPException(status_code=404, detail="Asset not found")
-        file_path = (settings.assets_dir / filename).resolve()
-        if not str(file_path).startswith(str(settings.assets_dir.resolve())) or not file_path.is_file():
+        assets_root = settings.assets_dir.resolve()
+        file_path = (assets_root / filename).resolve()
+        if assets_root not in file_path.parents or not file_path.is_file():
             raise HTTPException(status_code=404, detail="Asset not found")
+        st = file_path.stat()
+        etag = f'"{st.st_mtime_ns}-{st.st_size}"'
+        headers = {
+            "Cache-Control": "public, max-age=3600",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        }
+        inm = request.headers.get("if-none-match", "")
+        if inm:
+            candidates = [part.strip() for part in inm.split(",")]
+            if "*" in candidates or etag in candidates or f"W/{etag}" in candidates:
+                return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
         ext = filename.rsplit(".", 1)[-1].lower()
         media_type = ASSET_MEDIA_TYPES.get(ext, "application/octet-stream")
-        st = file_path.stat()
-        return FileResponse(
-            file_path,
-            media_type=media_type,
-            headers={
-                "Cache-Control": "public, max-age=3600",
-                "ETag": f'"{st.st_mtime_ns}-{st.st_size}"',
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return FileResponse(file_path, media_type=media_type, headers=headers)
 
     @application.get("/healthz")
     def healthcheck(db: Session = Depends(get_db)):
@@ -1061,6 +1111,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "family_name": str(userinfo.get("family_name", ""))[:100],
             "is_admin": is_admin,
             "is_user": is_user,
+            "roles_verified_at": time.time(),
             "attributes": _trim_session_attributes(userinfo.get("attributes")),
         }
         ensure_csrf_token(request)
@@ -1084,7 +1135,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     # --- Web UI ---
     @application.get("/")
     async def read_root(request: Request, db: Session = Depends(get_db)):
-        user = get_session_user(request)
+        user = await revalidate_session_user(request)
         if not user:
             return RedirectResponse(url="/login")
 
@@ -1530,6 +1581,67 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=413, detail="HTML input exceeds maximum size limit.")
         return {"html_content": sanitize_signature_html(req.html_content)}
 
+    @application.post("/api/lint-template")
+    async def lint_template_endpoint(
+        req: LintTemplateRequest,
+        ctx: AccessContext = Depends(get_access_ctx),
+        _csrf: None = Depends(verify_csrf),
+        db: Session = Depends(get_db),
+    ):
+        if len(req.template_html.encode("utf-8")) > settings.max_html_bytes:
+            raise HTTPException(status_code=413, detail="Template HTML exceeds maximum size limit.")
+        if len(req.footer_html.encode("utf-8")) > settings.max_html_bytes:
+            raise HTTPException(status_code=413, detail="Footer HTML exceeds maximum size limit.")
+
+        allowed_custom_keys: list[str] = []
+        if ctx.is_any_admin and req.custom_attributes is not None:
+            try:
+                validated = validate_custom_attributes([c.model_dump() for c in req.custom_attributes])
+                allowed_custom_keys = [entry["key"] for entry in validated]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        else:
+            target_domain = ""
+            if req.domain_name:
+                try:
+                    target_domain = normalize_domain(req.domain_name)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+            elif "@" in ctx.email:
+                target_domain = ctx.email.split("@")[-1]
+
+            if target_domain:
+                dom_obj = await anyio.to_thread.run_sync(
+                    lambda: db.query(DomainDB).filter(DomainDB.domain_name == target_domain).first()
+                )
+                allowed_custom_keys = [entry["key"] for entry in parse_custom_attributes(dom_obj)]
+
+        tpl_report = lint_template_html(req.template_html, allowed_custom_keys=allowed_custom_keys)
+        if req.footer_enabled or (req.footer_html or "").strip():
+            ftr_report = lint_template_html(req.footer_html, allowed_custom_keys=allowed_custom_keys)
+        else:
+            ftr_report = {"ok": True, "has_errors": False, "has_warnings": False, "errors": [], "warnings": []}
+
+        combined_errors = [
+            {**item, "section": "template"} for item in tpl_report["errors"]
+        ] + [
+            {**item, "section": "footer"} for item in ftr_report["errors"]
+        ]
+        combined_warnings = [
+            {**item, "section": "template"} for item in tpl_report["warnings"]
+        ] + [
+            {**item, "section": "footer"} for item in ftr_report["warnings"]
+        ]
+        return {
+            "ok": not combined_errors and not combined_warnings,
+            "has_errors": bool(combined_errors),
+            "has_warnings": bool(combined_warnings),
+            "template": tpl_report,
+            "footer": ftr_report,
+            "errors": combined_errors,
+            "warnings": combined_warnings,
+        }
+
     @application.post("/api/preview")
     async def preview_signature(
         req: PreviewRequest,
@@ -1830,14 +1942,19 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         db: Session = Depends(get_db),
     ):
         _enforce_rate_limit(request, "personal_asset_upload", ctx.email, 30, 300)
-        if not _user_has_any_editable_signature(ctx, db):
+
+        def _check_personal_upload_policy():
+            can_up = _user_has_any_editable_signature(ctx, db)
+            cfg = get_app_settings(db)
+            return can_up, _quota_limits_from_settings(cfg)
+
+        can_upload, limits = await anyio.to_thread.run_sync(_check_personal_upload_policy)
+        if not can_upload:
             raise HTTPException(
                 status_code=403,
                 detail="Image uploads are disabled because none of your signatures allow custom edits.",
             )
 
-        app_cfg = get_app_settings(db)
-        limits = _quota_limits_from_settings(app_cfg)
         file_limit = settings.max_asset_bytes if ctx.is_global_admin else min(limits["max_file_bytes"], settings.max_asset_bytes)
 
         raw_bytes = await file.read(file_limit + 1)
@@ -1853,13 +1970,14 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
         if not ctx.is_global_admin:
-            cur_count, cur_bytes = _personal_quota_usage(db, ctx.email)
+            cur_count, cur_bytes = await anyio.to_thread.run_sync(_personal_quota_usage, db, ctx.email)
+            new_disk_bytes = len(processed.active_bytes) + len(processed.original_bytes)
             if limits["max_count_per_user"] > 0 and cur_count >= limits["max_count_per_user"]:
                 raise HTTPException(
                     status_code=403,
                     detail=f"Personal image limit reached ({limits['max_count_per_user']} images maximum).",
                 )
-            if cur_bytes + len(processed.active_bytes) > limits["max_user_total_bytes"]:
+            if cur_bytes + new_disk_bytes > limits["max_user_total_bytes"]:
                 raise HTTPException(
                     status_code=413,
                     detail="Personal image storage quota exceeded.",
@@ -1869,50 +1987,58 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             _save_processed_asset_files, processed.active_bytes, processed.original_bytes, processed.ext
         )
         orig_label = Path(file.filename or f"upload.{processed.ext}").name[:120]
-        now = utc_now_iso()
-        asset = AssetDB(
-            filename=stored_name,
-            original_filename=orig_stored_name,
-            original_name=orig_label,
-            content_type=processed.mime_type,
-            size_bytes=len(processed.active_bytes),
-            original_size_bytes=len(processed.original_bytes),
-            uploaded_by=ctx.email,
-            scope="personal",
-            owner_email=ctx.email,
-            domain_id=None,
-            all_domains=False,
-            visible_to_users=True,
-            domain_admin_can_edit=False,
-            counts_toward_quota=not ctx.is_global_admin,
-            width=processed.width,
-            height=processed.height,
-            orig_width=processed.width,
-            orig_height=processed.height,
-            is_animated=processed.is_animated,
-            edit_params_json="{}",
-            edit_version=1,
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(asset)
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="asset.personal.upload",
-            target=stored_name,
-            details={"original_name": orig_label, "size_bytes": len(processed.active_bytes)},
-        )
-        db.commit()
-        db.refresh(asset)
-        return _serialize_asset(
-            request,
-            settings,
-            ctx,
-            asset,
-            assigned_ids=[],
-            domain_names=_domain_id_name_map(db),
-        )
+
+        def _persist_personal_asset():
+            now = utc_now_iso()
+            asset = AssetDB(
+                filename=stored_name,
+                original_filename=orig_stored_name,
+                original_name=orig_label,
+                content_type=processed.mime_type,
+                size_bytes=len(processed.active_bytes),
+                original_size_bytes=len(processed.original_bytes),
+                uploaded_by=ctx.email,
+                scope="personal",
+                owner_email=ctx.email,
+                domain_id=None,
+                all_domains=False,
+                visible_to_users=True,
+                domain_admin_can_edit=False,
+                counts_toward_quota=not ctx.is_global_admin,
+                width=processed.width,
+                height=processed.height,
+                orig_width=processed.width,
+                orig_height=processed.height,
+                is_animated=processed.is_animated,
+                edit_params_json="{}",
+                edit_version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(asset)
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="asset.personal.upload",
+                target=stored_name,
+                details={
+                    "original_name": orig_label,
+                    "size_bytes": len(processed.active_bytes),
+                    "original_size_bytes": len(processed.original_bytes),
+                },
+            )
+            db.commit()
+            db.refresh(asset)
+            return _serialize_asset(
+                request,
+                settings,
+                ctx,
+                asset,
+                assigned_ids=[],
+                domain_names=_domain_id_name_map(db),
+            )
+
+        return await anyio.to_thread.run_sync(_persist_personal_asset)
 
     @application.post("/api/admin/assets", status_code=status.HTTP_201_CREATED)
     async def upload_admin_asset(
@@ -1928,6 +2054,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
         db: Session = Depends(get_db),
     ):
+        _enforce_rate_limit(request, "admin_asset_upload", ctx.email, 60, 300)
         effective_scope = scope or ("global" if ctx.is_global_admin else "domain")
         if effective_scope not in {"global", "domain"}:
             raise HTTPException(status_code=400, detail="Admin upload scope must be 'global' or 'domain'.")
@@ -1940,7 +2067,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         if effective_scope == "domain":
             if domain_id is None:
                 raise HTTPException(status_code=400, detail="domain_id is required for domain-scoped asset uploads.")
-            target_domain_obj = db.query(DomainDB).filter(DomainDB.id == domain_id).first()
+            target_domain_obj = await anyio.to_thread.run_sync(
+                lambda: db.query(DomainDB).filter(DomainDB.id == domain_id).first()
+            )
             if not target_domain_obj:
                 raise HTTPException(status_code=404, detail="Target domain not found.")
             assert_domain_access(ctx, domain_id=target_domain_obj.id)
@@ -1954,14 +2083,16 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             except Exception as exc:
                 raise HTTPException(status_code=400, detail="Invalid assigned_domain_ids payload.") from exc
             if parsed_assigned_ids:
-                valid_ids = {
-                    int(row[0])
-                    for row in db.query(DomainDB.id).filter(DomainDB.id.in_(parsed_assigned_ids)).all()
-                }
+                valid_ids = await anyio.to_thread.run_sync(
+                    lambda: {
+                        int(row[0])
+                        for row in db.query(DomainDB.id).filter(DomainDB.id.in_(parsed_assigned_ids)).all()
+                    }
+                )
                 if len(valid_ids) != len(parsed_assigned_ids):
                     raise HTTPException(status_code=400, detail="One or more assigned domain IDs do not exist.")
 
-        app_cfg = get_app_settings(db)
+        app_cfg = await anyio.to_thread.run_sync(get_app_settings, db)
         limits = _quota_limits_from_settings(app_cfg)
         file_limit = settings.max_asset_bytes if ctx.is_global_admin else min(limits["max_file_bytes"], settings.max_asset_bytes)
 
@@ -1978,8 +2109,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
         if not ctx.is_global_admin and target_domain_obj is not None:
-            _cnt, dom_bytes = _domain_quota_usage(db, target_domain_obj.id)
-            if dom_bytes + len(processed.active_bytes) > limits["max_domain_total_bytes"]:
+            _cnt, dom_bytes = await anyio.to_thread.run_sync(_domain_quota_usage, db, target_domain_obj.id)
+            new_disk_bytes = len(processed.active_bytes) + len(processed.original_bytes)
+            if dom_bytes + new_disk_bytes > limits["max_domain_total_bytes"]:
                 raise HTTPException(
                     status_code=413,
                     detail="Domain image storage quota exceeded.",
@@ -1989,7 +2121,6 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             _save_processed_asset_files, processed.active_bytes, processed.original_bytes, processed.ext
         )
         orig_label = Path(file.filename or f"upload.{processed.ext}").name[:120]
-        now = utc_now_iso()
         effective_all_domains = (
             bool(all_domains) if all_domains is not None else (effective_scope == "global" and not parsed_assigned_ids)
         )
@@ -1997,59 +2128,64 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             effective_all_domains = False
             parsed_assigned_ids = []
 
-        asset = AssetDB(
-            filename=stored_name,
-            original_filename=orig_stored_name,
-            original_name=orig_label,
-            content_type=processed.mime_type,
-            size_bytes=len(processed.active_bytes),
-            original_size_bytes=len(processed.original_bytes),
-            uploaded_by=ctx.email,
-            scope=effective_scope,
-            owner_email="",
-            domain_id=target_domain_obj.id if target_domain_obj else None,
-            all_domains=effective_all_domains,
-            visible_to_users=bool(visible_to_users),
-            domain_admin_can_edit=bool(domain_admin_can_edit) if effective_scope == "global" else False,
-            counts_toward_quota=not ctx.is_global_admin,
-            width=processed.width,
-            height=processed.height,
-            orig_width=processed.width,
-            orig_height=processed.height,
-            is_animated=processed.is_animated,
-            edit_params_json="{}",
-            edit_version=1,
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(asset)
-        db.flush()
-        for did in parsed_assigned_ids:
-            db.add(AssetDomainAssignmentDB(asset_id=asset.id, domain_id=did))
+        def _persist_admin_asset():
+            now = utc_now_iso()
+            asset = AssetDB(
+                filename=stored_name,
+                original_filename=orig_stored_name,
+                original_name=orig_label,
+                content_type=processed.mime_type,
+                size_bytes=len(processed.active_bytes),
+                original_size_bytes=len(processed.original_bytes),
+                uploaded_by=ctx.email,
+                scope=effective_scope,
+                owner_email="",
+                domain_id=target_domain_obj.id if target_domain_obj else None,
+                all_domains=effective_all_domains,
+                visible_to_users=bool(visible_to_users),
+                domain_admin_can_edit=bool(domain_admin_can_edit) if effective_scope == "global" else False,
+                counts_toward_quota=not ctx.is_global_admin,
+                width=processed.width,
+                height=processed.height,
+                orig_width=processed.width,
+                orig_height=processed.height,
+                is_animated=processed.is_animated,
+                edit_params_json="{}",
+                edit_version=1,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(asset)
+            db.flush()
+            for did in parsed_assigned_ids:
+                db.add(AssetDomainAssignmentDB(asset_id=asset.id, domain_id=did))
 
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="asset.upload",
-            target=stored_name,
-            domain_name=target_domain_obj.domain_name if target_domain_obj else "",
-            details={
-                "original_name": orig_label,
-                "size_bytes": len(processed.active_bytes),
-                "scope": effective_scope,
-                "domain_id": target_domain_obj.id if target_domain_obj else None,
-            },
-        )
-        db.commit()
-        db.refresh(asset)
-        return _serialize_asset(
-            request,
-            settings,
-            ctx,
-            asset,
-            assigned_ids=parsed_assigned_ids,
-            domain_names=_domain_id_name_map(db),
-        )
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="asset.upload",
+                target=stored_name,
+                domain_name=target_domain_obj.domain_name if target_domain_obj else "",
+                details={
+                    "original_name": orig_label,
+                    "size_bytes": len(processed.active_bytes),
+                    "original_size_bytes": len(processed.original_bytes),
+                    "scope": effective_scope,
+                    "domain_id": target_domain_obj.id if target_domain_obj else None,
+                },
+            )
+            db.commit()
+            db.refresh(asset)
+            return _serialize_asset(
+                request,
+                settings,
+                ctx,
+                asset,
+                assigned_ids=parsed_assigned_ids,
+                domain_names=_domain_id_name_map(db),
+            )
+
+        return await anyio.to_thread.run_sync(_persist_admin_asset)
 
     @application.get("/api/assets/{asset_id}/original")
     def get_asset_original(
@@ -2155,31 +2291,71 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
         db: Session = Depends(get_db),
     ):
-        asset = db.query(AssetDB).filter(AssetDB.id == asset_id).first()
+        _enforce_rate_limit(request, "asset_edit", ctx.email, 30, 300)
+
+        def _load_asset_and_quota():
+            a = db.query(AssetDB).filter(AssetDB.id == asset_id).first()
+            if not a:
+                return None, [], {}, 0
+            a_map = _asset_assigned_domain_map(db, [a.id])
+            a_ids = a_map.get(a.id, [])
+            cfg = get_app_settings(db)
+            limits = _quota_limits_from_settings(cfg)
+            used_bytes = 0
+            if a.counts_toward_quota and not ctx.is_global_admin:
+                if a.scope == "personal":
+                    _cnt, used_bytes = _personal_quota_usage(db, a.owner_email or ctx.email)
+                elif a.scope == "domain" and a.domain_id is not None:
+                    _cnt, used_bytes = _domain_quota_usage(db, int(a.domain_id))
+            return a, a_ids, limits, used_bytes
+
+        asset, assigned_ids, limits, current_used_bytes = await anyio.to_thread.run_sync(_load_asset_and_quota)
         if not asset:
             raise HTTPException(status_code=404, detail="Asset not found")
-        assign_map = _asset_assigned_domain_map(db, [asset.id])
-        assigned_ids = assign_map.get(asset.id, [])
         if not _can_edit_asset(ctx, asset, assigned_ids):
             raise HTTPException(status_code=403, detail="You do not have permission to edit this asset.")
 
         if not is_safe_asset_filename(asset.filename):
             raise HTTPException(status_code=400, detail="Invalid stored asset filename.")
+        if bool(asset.is_animated):
+            raise HTTPException(
+                status_code=400,
+                detail="Animated GIFs cannot be cropped or transformed without losing animation.",
+            )
 
         active_path = settings.assets_dir / asset.filename
-        if asset.original_filename and is_safe_original_asset_filename(asset.original_filename):
-            orig_path = settings.assets_dir / asset.original_filename
-            if not orig_path.is_file() and active_path.is_file():
-                await anyio.to_thread.run_sync(atomic_write_bytes, orig_path, active_path.read_bytes())
-        else:
-            orig_name = f"orig_{asset.filename}"
-            orig_path = settings.assets_dir / orig_name
-            if not orig_path.is_file():
-                if not active_path.is_file():
-                    raise HTTPException(status_code=404, detail="Asset file missing on disk.")
-                await anyio.to_thread.run_sync(atomic_write_bytes, orig_path, active_path.read_bytes())
-            asset.original_filename = orig_name
-            asset.original_size_bytes = orig_path.stat().st_size
+
+        def _prepare_edit_paths():
+            pending_orig: Optional[bytes] = None
+            if asset.original_filename and is_safe_original_asset_filename(asset.original_filename):
+                o_path = settings.assets_dir / asset.original_filename
+                if o_path.is_file():
+                    src = o_path
+                elif active_path.is_file():
+                    src = active_path
+                    pending_orig = active_path.read_bytes()
+                else:
+                    return None, None, None, None, None
+                return o_path, src, pending_orig, None, None
+
+            o_name = f"orig_{asset.filename}"
+            o_path = settings.assets_dir / o_name
+            if o_path.is_file():
+                src = o_path
+                o_size = o_path.stat().st_size
+            elif active_path.is_file():
+                src = active_path
+                pending_orig = active_path.read_bytes()
+                o_size = len(pending_orig)
+            else:
+                return None, None, None, None, None
+            return o_path, src, pending_orig, o_name, o_size
+
+        orig_path, source_path, pending_orig_bytes, new_orig_name, new_orig_size = await anyio.to_thread.run_sync(
+            _prepare_edit_paths
+        )
+        if orig_path is None or source_path is None:
+            raise HTTPException(status_code=404, detail="Asset file missing on disk.")
 
         ext = asset.filename.rsplit(".", 1)[-1].lower()
         params_dict = {
@@ -2191,32 +2367,63 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "resize_h": payload.resize_h,
         }
         try:
-            new_w, new_h, new_size, clean_params = await anyio.to_thread.run_sync(
-                apply_image_edits, orig_path, active_path, ext, params_dict
+            new_w, new_h, out_bytes, clean_params = await anyio.to_thread.run_sync(
+                render_image_edits, source_path, ext, params_dict
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-        asset.width = new_w
-        asset.height = new_h
-        asset.size_bytes = new_size
-        asset.edit_params_json = json.dumps(clean_params)
-        asset.edit_version = int(asset.edit_version or 1) + 1
-        asset.updated_at = utc_now_iso()
+        new_size = len(out_bytes)
+        if asset.counts_toward_quota and not ctx.is_global_admin:
+            file_limit = min(limits["max_file_bytes"], settings.max_asset_bytes)
+            if new_size > file_limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Edited image exceeds maximum allowed file size of {file_limit // 1024} KB.",
+                )
+            delta = new_size - int(asset.size_bytes or 0) + (new_orig_size if new_orig_name else 0)
+            if delta > 0:
+                total_limit = (
+                    limits["max_user_total_bytes"]
+                    if asset.scope == "personal"
+                    else limits["max_domain_total_bytes"]
+                )
+                if current_used_bytes + delta > total_limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Image storage quota exceeded by edited output size.",
+                    )
 
-        dom_map = _domain_id_name_map(db)
-        dom_name = dom_map.get(int(asset.domain_id), "") if asset.domain_id is not None else ""
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="asset.edit",
-            target=asset.filename,
-            domain_name=dom_name,
-            details={"width": new_w, "height": new_h, "edit_version": asset.edit_version},
-        )
-        db.commit()
-        db.refresh(asset)
-        return _serialize_asset(request, settings, ctx, asset, assigned_ids=assigned_ids, domain_names=dom_map)
+        if pending_orig_bytes is not None:
+            await anyio.to_thread.run_sync(atomic_write_bytes, orig_path, pending_orig_bytes)
+        await anyio.to_thread.run_sync(atomic_write_bytes, active_path, out_bytes)
+
+        def _commit_edit():
+            if new_orig_name is not None and new_orig_size is not None:
+                asset.original_filename = new_orig_name
+                asset.original_size_bytes = new_orig_size
+            asset.width = new_w
+            asset.height = new_h
+            asset.size_bytes = new_size
+            asset.edit_params_json = json.dumps(clean_params)
+            asset.edit_version = int(asset.edit_version or 1) + 1
+            asset.updated_at = utc_now_iso()
+
+            dom_map = _domain_id_name_map(db)
+            dom_name = dom_map.get(int(asset.domain_id), "") if asset.domain_id is not None else ""
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="asset.edit",
+                target=asset.filename,
+                domain_name=dom_name,
+                details={"width": new_w, "height": new_h, "size_bytes": new_size, "edit_version": asset.edit_version},
+            )
+            db.commit()
+            db.refresh(asset)
+            return _serialize_asset(request, settings, ctx, asset, assigned_ids=assigned_ids, domain_names=dom_map)
+
+        return await anyio.to_thread.run_sync(_commit_edit)
 
     @application.post("/api/assets/{asset_id}/revert")
     async def revert_asset_image(
@@ -2226,11 +2433,27 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
         db: Session = Depends(get_db),
     ):
-        asset = db.query(AssetDB).filter(AssetDB.id == asset_id).first()
+        _enforce_rate_limit(request, "asset_edit", ctx.email, 30, 300)
+
+        def _load_revert_ctx():
+            a = db.query(AssetDB).filter(AssetDB.id == asset_id).first()
+            if not a:
+                return None, [], {}, 0
+            a_map = _asset_assigned_domain_map(db, [a.id])
+            a_ids = a_map.get(a.id, [])
+            cfg = get_app_settings(db)
+            limits = _quota_limits_from_settings(cfg)
+            used_bytes = 0
+            if a.counts_toward_quota and not ctx.is_global_admin:
+                if a.scope == "personal":
+                    _cnt, used_bytes = _personal_quota_usage(db, a.owner_email or ctx.email)
+                elif a.scope == "domain" and a.domain_id is not None:
+                    _cnt, used_bytes = _domain_quota_usage(db, int(a.domain_id))
+            return a, a_ids, limits, used_bytes
+
+        asset, assigned_ids, limits, current_used_bytes = await anyio.to_thread.run_sync(_load_revert_ctx)
         if not asset:
             raise HTTPException(status_code=404, detail="Asset not found")
-        assign_map = _asset_assigned_domain_map(db, [asset.id])
-        assigned_ids = assign_map.get(asset.id, [])
         if not _can_edit_asset(ctx, asset, assigned_ids):
             raise HTTPException(status_code=403, detail="You do not have permission to revert this asset.")
 
@@ -2238,32 +2461,52 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="No preserved original file exists for this asset.")
         orig_path = settings.assets_dir / asset.original_filename
         active_path = settings.assets_dir / asset.filename
-        if not orig_path.is_file():
-            raise HTTPException(status_code=404, detail="Original image file not found on disk.")
 
-        orig_bytes = await anyio.to_thread.run_sync(orig_path.read_bytes)
+        def _read_orig_if_exists() -> Optional[bytes]:
+            return orig_path.read_bytes() if orig_path.is_file() else None
+
+        orig_bytes = await anyio.to_thread.run_sync(_read_orig_if_exists)
+        if orig_bytes is None:
+            raise HTTPException(status_code=404, detail="Original image file not found on disk.")
+        if asset.counts_toward_quota and not ctx.is_global_admin:
+            delta = len(orig_bytes) - int(asset.size_bytes or 0)
+            if delta > 0:
+                total_limit = (
+                    limits["max_user_total_bytes"]
+                    if asset.scope == "personal"
+                    else limits["max_domain_total_bytes"]
+                )
+                if current_used_bytes + delta > total_limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Reverting to original image exceeds storage quota.",
+                    )
+
         await anyio.to_thread.run_sync(atomic_write_bytes, active_path, orig_bytes)
 
-        asset.width = int(asset.orig_width or asset.width or 0)
-        asset.height = int(asset.orig_height or asset.height or 0)
-        asset.size_bytes = len(orig_bytes)
-        asset.edit_params_json = "{}"
-        asset.edit_version = int(asset.edit_version or 1) + 1
-        asset.updated_at = utc_now_iso()
+        def _commit_revert():
+            asset.width = int(asset.orig_width or asset.width or 0)
+            asset.height = int(asset.orig_height or asset.height or 0)
+            asset.size_bytes = len(orig_bytes)
+            asset.edit_params_json = "{}"
+            asset.edit_version = int(asset.edit_version or 1) + 1
+            asset.updated_at = utc_now_iso()
 
-        dom_map = _domain_id_name_map(db)
-        dom_name = dom_map.get(int(asset.domain_id), "") if asset.domain_id is not None else ""
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="asset.revert",
-            target=asset.filename,
-            domain_name=dom_name,
-            details={"edit_version": asset.edit_version},
-        )
-        db.commit()
-        db.refresh(asset)
-        return _serialize_asset(request, settings, ctx, asset, assigned_ids=assigned_ids, domain_names=dom_map)
+            dom_map = _domain_id_name_map(db)
+            dom_name = dom_map.get(int(asset.domain_id), "") if asset.domain_id is not None else ""
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="asset.revert",
+                target=asset.filename,
+                domain_name=dom_name,
+                details={"edit_version": asset.edit_version},
+            )
+            db.commit()
+            db.refresh(asset)
+            return _serialize_asset(request, settings, ctx, asset, assigned_ids=assigned_ids, domain_names=dom_map)
+
+        return await anyio.to_thread.run_sync(_commit_revert)
 
     def _scan_asset_references(db: Session, filenames: set[str]) -> dict[str, dict[str, Any]]:
         results: dict[str, dict[str, Any]] = {
@@ -2281,31 +2524,29 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
         domains = db.query(DomainDB.domain_name, DomainDB.template_html, DomainDB.footer_html).all()
         for dname, tpl_html, ftr_html in domains:
-            tpl_str = tpl_html or ""
-            ftr_str = ftr_html or ""
-            for fname in filenames:
-                hit = False
-                if fname in tpl_str:
-                    results[fname]["domain_template_count"] += 1
-                    results[fname]["total_references"] += 1
-                    hit = True
-                if fname in ftr_str:
-                    results[fname]["domain_footer_count"] += 1
-                    results[fname]["total_references"] += 1
-                    hit = True
-                if hit:
-                    results[fname]["domain_names"].add(str(dname).lower())
+            dom_lower = str(dname).lower()
+            tpl_refs = {m.lower() for m in _ASSET_FILENAME_REF_RE.findall(tpl_html or "")} & filenames
+            ftr_refs = {m.lower() for m in _ASSET_FILENAME_REF_RE.findall(ftr_html or "")} & filenames
+            for fname in tpl_refs:
+                results[fname]["domain_template_count"] += 1
+                results[fname]["total_references"] += 1
+                results[fname]["domain_names"].add(dom_lower)
+            for fname in ftr_refs:
+                results[fname]["domain_footer_count"] += 1
+                results[fname]["total_references"] += 1
+                results[fname]["domain_names"].add(dom_lower)
 
         overrides = db.query(UserOverrideDB.user_email, UserOverrideDB.html_content).all()
         for uemail, uhtml in overrides:
-            html_str = uhtml or ""
+            ov_refs = {m.lower() for m in _ASSET_FILENAME_REF_RE.findall(uhtml or "")} & filenames
+            if not ov_refs:
+                continue
             dom_part = str(uemail or "").rsplit("@", 1)[-1].lower()
-            for fname in filenames:
-                if fname in html_str:
-                    results[fname]["user_override_count"] += 1
-                    results[fname]["total_references"] += 1
-                    if dom_part:
-                        results[fname]["domain_names"].add(dom_part)
+            for fname in ov_refs:
+                results[fname]["user_override_count"] += 1
+                results[fname]["total_references"] += 1
+                if dom_part:
+                    results[fname]["domain_names"].add(dom_part)
 
         return results
 
@@ -2550,6 +2791,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         db_domain.footer_enabled = domain_update.footer_enabled
         db_domain.footer_html = sanitized_footer
         db_domain.custom_attributes_json = attrs_json
+        db_domain.embed_inline_images = bool(domain_update.embed_inline_images)
 
         if content_changed:
             _record_revision(db, domain_obj=db_domain, saved_by=ctx.email, note="Settings update")
@@ -2565,6 +2807,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 "allow_overrides": db_domain.allow_overrides,
                 "inject_on_replies": db_domain.inject_on_replies,
                 "footer_enabled": db_domain.footer_enabled,
+                "embed_inline_images": db_domain.embed_inline_images,
                 "custom_attr_count": len(validated_attrs),
             },
         )
@@ -2584,17 +2827,27 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Domain not found")
 
         domain_name = db_domain.domain_name
-        escaped_domain = escape_like_pattern(domain_name)
-        matching_overrides = (
+        deleted_overrides = (
             db.query(UserOverrideDB)
-            .filter(UserOverrideDB.user_email.like(f"%@{escaped_domain}", escape="\\"))
+            .filter(UserOverrideDB.domain_name == domain_name.lower())
+            .delete(synchronize_session=False)
+        )
+        deleted_revisions = (
+            db.query(TemplateRevisionDB)
+            .filter(TemplateRevisionDB.domain_id == domain_id)
+            .delete(synchronize_session=False)
+        )
+        escaped_domain = escape_like_pattern(domain_name)
+        matching_profiles = (
+            db.query(LocalProfileDB)
+            .filter(LocalProfileDB.email.like(f"%@{escaped_domain}", escape="\\"))
             .all()
         )
-        deleted_overrides = 0
-        for ov in matching_overrides:
-            if ov.user_email.rsplit("@", 1)[-1].lower() == domain_name.lower():
-                db.delete(ov)
-                deleted_overrides += 1
+        deleted_local_profiles = 0
+        for lp in matching_profiles:
+            if lp.email.rsplit("@", 1)[-1].lower() == domain_name.lower():
+                db.delete(lp)
+                deleted_local_profiles += 1
 
         # Remove disk files for domain-scoped assets owned by this domain before cascade deleting DB rows.
         domain_assets = db.query(AssetDB).filter(AssetDB.domain_id == domain_id).all()
@@ -2613,7 +2866,11 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             action="domain.delete",
             target=domain_name,
             domain_name=domain_name,
-            details={"deleted_overrides": deleted_overrides},
+            details={
+                "deleted_overrides": deleted_overrides,
+                "deleted_revisions": deleted_revisions,
+                "deleted_local_profiles": deleted_local_profiles,
+            },
         )
         db.commit()
         return {"status": "deleted", "deleted_overrides": deleted_overrides}
@@ -2631,18 +2888,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         assert_domain_access(ctx, domain_name=norm_domain)
 
-        escaped = escape_like_pattern(norm_domain)
         candidates = (
             db.query(UserOverrideDB)
-            .filter(UserOverrideDB.user_email.like(f"%@{escaped}", escape="\\"))
+            .filter(UserOverrideDB.domain_name == norm_domain)
             .order_by(UserOverrideDB.user_email.asc())
             .all()
         )
-        return [
-            serialize_override(ov)
-            for ov in candidates
-            if ov.user_email.rsplit("@", 1)[-1].lower() == norm_domain
-        ]
+        return [serialize_override(ov) for ov in candidates]
 
     @application.post("/api/admin/overrides")
     def save_admin_override(
@@ -2759,6 +3011,19 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         variables = resolved_prof["variables"]
 
         compiled = compile_signature_bundle(domain_obj, override_obj, variables, is_reply=req.is_reply)
+        inline_images_count = 0
+        skipped_cid_images: list[dict[str, Any]] = []
+        if domain_obj and bool(getattr(domain_obj, "embed_inline_images", False)) and compiled.get("html"):
+            _, cid_imgs = await anyio.to_thread.run_sync(
+                lambda: extract_and_rewrite_cid_images(
+                    compiled["html"],
+                    settings.assets_dir,
+                    app_base_url=settings.app_base_url,
+                    skipped_out=skipped_cid_images,
+                )
+            )
+            inline_images_count = len(cid_imgs)
+
         return {
             "email": norm_email,
             "lookup_email": lookup_email,
@@ -2771,6 +3036,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "local_profile_inactive": resolved_prof["local_profile_inactive"],
             "resolved_variables": variables,
             "custom_attributes": custom_attrs,
+            "inline_images_count": inline_images_count,
+            "skipped_cid_images": skipped_cid_images,
             "policy": {
                 "is_active": bool(domain_obj.is_active) if domain_obj else False,
                 "allow_overrides": bool(domain_obj.allow_overrides) if domain_obj else False,
@@ -2778,6 +3045,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 "trim_whitespace": bool(domain_obj.trim_whitespace) if domain_obj else True,
                 "strip_device_signatures": bool(domain_obj.strip_device_signatures) if domain_obj else False,
                 "footer_enabled": bool(domain_obj.footer_enabled) if domain_obj else False,
+                "embed_inline_images": bool(getattr(domain_obj, "embed_inline_images", False)) if domain_obj else False,
                 "user_is_disabled": bool(override_obj.is_disabled) if override_obj else False,
                 "override_set_by_admin": bool(override_obj.set_by_admin) if override_obj else False,
             },
@@ -3063,8 +3331,13 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         ctx: AccessContext = Depends(require_global_admin_ctx),
         db: Session = Depends(get_db),
     ):
-        users = db.query(DelegatedUserDB).order_by(DelegatedUserDB.email.asc()).all()
-        non_self = [du for du in users if du.email.lower() != ctx.email]
+        def _load_delegated():
+            users = db.query(DelegatedUserDB).order_by(DelegatedUserDB.email.asc()).all()
+            non_self_list = [du for du in users if du.email.lower() != ctx.email]
+            serialized_list = [_serialize_delegated_user(db, du) for du in non_self_list]
+            return non_self_list, serialized_list
+
+        non_self, serialized_items = await anyio.to_thread.run_sync(_load_delegated)
         ak_client: AuthentikClient = application.state.authentik_client
 
         if ak_client.is_configured and non_self:
@@ -3073,8 +3346,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             lookups = [None] * len(non_self)
 
         results: list[dict[str, Any]] = []
-        for du, lookup in zip(non_self, lookups):
-            item = _serialize_delegated_user(db, du)
+        for item, lookup in zip(serialized_items, lookups):
             if not ak_client.is_configured:
                 item["authentik_status"] = {
                     "configured": False,
@@ -3236,38 +3508,42 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
         await _ensure_not_global_admin_email(norm_email, ctx.email)
-        existing = db.query(DelegatedUserDB).filter(DelegatedUserDB.email == norm_email).first()
-        if existing:
-            raise HTTPException(status_code=409, detail=f"User '{norm_email}' is already in the Access Control list.")
 
-        clean_dom_ids, clean_sigs = _validate_access_control_inputs(db, payload.domain_ids, payload.signature_emails)
-        clean_sigs = [s for s in clean_sigs if s != norm_email]
+        def _create():
+            existing = db.query(DelegatedUserDB).filter(DelegatedUserDB.email == norm_email).first()
+            if existing:
+                raise HTTPException(status_code=409, detail=f"User '{norm_email}' is already in the Access Control list.")
 
-        now = utc_now_iso()
-        du = DelegatedUserDB(
-            email=norm_email,
-            notes=(payload.notes or "").strip()[:300],
-            created_by=ctx.email,
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(du)
-        db.flush()
-        for did in clean_dom_ids:
-            db.add(DelegatedUserDomainDB(delegated_user_id=du.id, domain_id=did))
-        for sig_email in clean_sigs:
-            db.add(DelegatedUserSignatureDB(delegated_user_id=du.id, target_email=sig_email))
+            clean_dom_ids, clean_sigs = _validate_access_control_inputs(db, payload.domain_ids, payload.signature_emails)
+            clean_sigs = [s for s in clean_sigs if s != norm_email]
 
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="access.user.create",
-            target=norm_email,
-            details={"domain_ids": clean_dom_ids, "signature_count": len(clean_sigs)},
-        )
-        db.commit()
-        db.refresh(du)
-        return _serialize_delegated_user(db, du)
+            now = utc_now_iso()
+            du = DelegatedUserDB(
+                email=norm_email,
+                notes=(payload.notes or "").strip()[:300],
+                created_by=ctx.email,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(du)
+            db.flush()
+            for did in clean_dom_ids:
+                db.add(DelegatedUserDomainDB(delegated_user_id=du.id, domain_id=did))
+            for sig_email in clean_sigs:
+                db.add(DelegatedUserSignatureDB(delegated_user_id=du.id, target_email=sig_email))
+
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="access.user.create",
+                target=norm_email,
+                details={"domain_ids": clean_dom_ids, "signature_count": len(clean_sigs)},
+            )
+            db.commit()
+            db.refresh(du)
+            return _serialize_delegated_user(db, du)
+
+        return await anyio.to_thread.run_sync(_create)
 
     @application.put("/api/admin/access-control/{user_id}")
     async def update_delegated_user(
@@ -3277,8 +3553,10 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
         db: Session = Depends(get_db),
     ):
-        du = db.query(DelegatedUserDB).filter(DelegatedUserDB.id == user_id).first()
-        if not du:
+        du_exists = await anyio.to_thread.run_sync(
+            lambda: db.query(DelegatedUserDB.id).filter(DelegatedUserDB.id == user_id).first()
+        )
+        if not du_exists:
             raise HTTPException(status_code=404, detail="Delegated user entry not found.")
 
         try:
@@ -3287,37 +3565,44 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
         await _ensure_not_global_admin_email(norm_email, ctx.email)
-        if norm_email != du.email:
-            clash = db.query(DelegatedUserDB).filter(DelegatedUserDB.email == norm_email).first()
-            if clash:
-                raise HTTPException(status_code=409, detail=f"User '{norm_email}' already exists in Access Control.")
 
-        clean_dom_ids, clean_sigs = _validate_access_control_inputs(db, payload.domain_ids, payload.signature_emails)
-        clean_sigs = [s for s in clean_sigs if s != norm_email]
+        def _update():
+            du = db.query(DelegatedUserDB).filter(DelegatedUserDB.id == user_id).first()
+            if not du:
+                raise HTTPException(status_code=404, detail="Delegated user entry not found.")
+            if norm_email != du.email:
+                clash = db.query(DelegatedUserDB).filter(DelegatedUserDB.email == norm_email).first()
+                if clash:
+                    raise HTTPException(status_code=409, detail=f"User '{norm_email}' already exists in Access Control.")
 
-        du.email = norm_email
-        du.notes = (payload.notes or "").strip()[:300]
-        du.updated_at = utc_now_iso()
+            clean_dom_ids, clean_sigs = _validate_access_control_inputs(db, payload.domain_ids, payload.signature_emails)
+            clean_sigs = [s for s in clean_sigs if s != norm_email]
 
-        db.query(DelegatedUserDomainDB).filter(DelegatedUserDomainDB.delegated_user_id == du.id).delete()
-        db.query(DelegatedUserSignatureDB).filter(DelegatedUserSignatureDB.delegated_user_id == du.id).delete()
-        db.flush()
+            du.email = norm_email
+            du.notes = (payload.notes or "").strip()[:300]
+            du.updated_at = utc_now_iso()
 
-        for did in clean_dom_ids:
-            db.add(DelegatedUserDomainDB(delegated_user_id=du.id, domain_id=did))
-        for sig_email in clean_sigs:
-            db.add(DelegatedUserSignatureDB(delegated_user_id=du.id, target_email=sig_email))
+            db.query(DelegatedUserDomainDB).filter(DelegatedUserDomainDB.delegated_user_id == du.id).delete()
+            db.query(DelegatedUserSignatureDB).filter(DelegatedUserSignatureDB.delegated_user_id == du.id).delete()
+            db.flush()
 
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="access.user.update",
-            target=norm_email,
-            details={"domain_ids": clean_dom_ids, "signature_count": len(clean_sigs)},
-        )
-        db.commit()
-        db.refresh(du)
-        return _serialize_delegated_user(db, du)
+            for did in clean_dom_ids:
+                db.add(DelegatedUserDomainDB(delegated_user_id=du.id, domain_id=did))
+            for sig_email in clean_sigs:
+                db.add(DelegatedUserSignatureDB(delegated_user_id=du.id, target_email=sig_email))
+
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="access.user.update",
+                target=norm_email,
+                details={"domain_ids": clean_dom_ids, "signature_count": len(clean_sigs)},
+            )
+            db.commit()
+            db.refresh(du)
+            return _serialize_delegated_user(db, du)
+
+        return await anyio.to_thread.run_sync(_update)
 
     @application.delete("/api/admin/access-control/{user_id}")
     def delete_delegated_user(
@@ -3393,7 +3678,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
         db: Session = Depends(get_db),
     ):
-        if not is_branding_dir_writable(settings.branding_dir):
+        writable = await anyio.to_thread.run_sync(is_branding_dir_writable, settings.branding_dir)
+        if not writable:
             raise HTTPException(
                 status_code=400,
                 detail=f"Branding directory '{settings.branding_dir}' is mounted read-only.",
@@ -3407,11 +3693,15 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
         dest = settings.branding_dir / "logo.png"
-        await anyio.to_thread.run_sync(atomic_write_bytes, dest, png_bytes)
-        os.chmod(dest, 0o644)
-        branding_cache.invalidate()
-        _record_audit(db, actor_email=ctx.email, action="branding.logo.upload", target="branding/logo.png")
-        db.commit()
+
+        def _write_and_audit():
+            atomic_write_bytes(dest, png_bytes)
+            os.chmod(dest, 0o644)
+            branding_cache.invalidate()
+            _record_audit(db, actor_email=ctx.email, action="branding.logo.upload", target="branding/logo.png")
+            db.commit()
+
+        await anyio.to_thread.run_sync(_write_and_audit)
         return {**branding_cache.get(), "writable": True}
 
     @application.delete("/api/admin/branding/logo")
@@ -3440,7 +3730,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
         db: Session = Depends(get_db),
     ):
-        if not is_branding_dir_writable(settings.branding_dir):
+        writable = await anyio.to_thread.run_sync(is_branding_dir_writable, settings.branding_dir)
+        if not writable:
             raise HTTPException(
                 status_code=400,
                 detail=f"Branding directory '{settings.branding_dir}' is mounted read-only.",
@@ -3454,11 +3745,15 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
         dest = settings.branding_dir / "favicon.ico"
-        await anyio.to_thread.run_sync(atomic_write_bytes, dest, ico_bytes)
-        os.chmod(dest, 0o644)
-        branding_cache.invalidate()
-        _record_audit(db, actor_email=ctx.email, action="branding.favicon.upload", target="branding/favicon.ico")
-        db.commit()
+
+        def _write_and_audit():
+            atomic_write_bytes(dest, ico_bytes)
+            os.chmod(dest, 0o644)
+            branding_cache.invalidate()
+            _record_audit(db, actor_email=ctx.email, action="branding.favicon.upload", target="branding/favicon.ico")
+            db.commit()
+
+        await anyio.to_thread.run_sync(_write_and_audit)
         return {**branding_cache.get(), "writable": True}
 
     @application.delete("/api/admin/branding/favicon")
@@ -3490,6 +3785,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         has_env_token = bool(settings.authentik_api_token)
         has_ui_token = bool(decrypt_app_secret(cfg.get("authentik_api_token_enc", ""), settings.secret_key))
         token_source = "env" if has_env_token else ("ui" if has_ui_token else "none")
+        has_env_wh = bool(settings.authentik_webhook_secret)
+        has_ui_wh = bool(decrypt_app_secret(cfg.get("authentik_webhook_secret_enc", ""), settings.secret_key))
+        wh_source = "env" if has_env_wh else ("ui" if has_ui_wh else "none")
         return {
             "domain_admin_audit_log_enabled": setting_bool(cfg, "domain_admin_audit_log_enabled", True),
             "upload_max_file_bytes": setting_int(cfg, "upload_max_file_bytes", 1_048_576, minimum=65536),
@@ -3499,9 +3797,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "plus_address_handling_enabled": setting_bool(cfg, "plus_address_handling_enabled", False),
             "plus_address_fallback_override": setting_bool(cfg, "plus_address_fallback_override", True),
             "plus_address_preserve_tag_in_email_var": setting_bool(cfg, "plus_address_preserve_tag_in_email_var", False),
+            "audit_log_retention_days": setting_int(cfg, "audit_log_retention_days", 0, minimum=0),
             "authentik_url_configured": bool(settings.authentik_url),
             "authentik_token_configured": ak_client.is_configured,
             "authentik_token_source": token_source,
+            "authentik_webhook_configured": bool(settings.authentik_webhook_secret or application.state.runtime_webhook_secret),
+            "authentik_webhook_source": wh_source,
         }
 
     @application.put("/api/admin/settings/authentik-token")
@@ -3538,6 +3839,41 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "authentik_token_source": "ui" if cleaned_token else "none",
         }
 
+    @application.put("/api/admin/settings/authentik-webhook-secret")
+    def update_ui_authentik_webhook_secret(
+        payload: AuthentikWebhookSecretPayload,
+        ctx: AccessContext = Depends(require_global_admin_ctx),
+        _csrf: None = Depends(verify_csrf),
+        db: Session = Depends(get_db),
+    ):
+        if settings.authentik_webhook_secret:
+            raise HTTPException(
+                status_code=400,
+                detail="AUTHENTIK_WEBHOOK_SECRET is already managed via environment variables/.env.",
+            )
+        cleaned_secret = (payload.secret or "").strip()
+        if len(cleaned_secret) > 2048:
+            raise HTTPException(status_code=400, detail="Webhook secret exceeds maximum length.")
+        if cleaned_secret and len(cleaned_secret) < 16:
+            raise HTTPException(status_code=400, detail="Webhook secret must be at least 16 characters long.")
+
+        if cleaned_secret:
+            encrypted = encrypt_app_secret(cleaned_secret, settings.secret_key)
+            set_app_settings(db, {"authentik_webhook_secret_enc": encrypted})
+            application.state.runtime_webhook_secret = cleaned_secret
+            action = "settings.authentik_webhook_secret.set"
+        else:
+            set_app_settings(db, {"authentik_webhook_secret_enc": ""})
+            application.state.runtime_webhook_secret = ""
+            action = "settings.authentik_webhook_secret.clear"
+
+        _record_audit(db, actor_email=ctx.email, action=action, target="app_settings")
+        db.commit()
+        return {
+            "authentik_webhook_configured": bool(application.state.runtime_webhook_secret),
+            "authentik_webhook_source": "ui" if cleaned_secret else "none",
+        }
+
     @application.post("/api/admin/settings/test-authentik")
     async def test_authentik_api_connection(
         payload: Optional[AuthentikTestPayload] = Body(default=None),
@@ -3566,6 +3902,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Per-user storage quota must be between 64 KB and 1024 MB.")
         if payload.upload_max_domain_total_bytes < 65536 or payload.upload_max_domain_total_bytes > MAX_GLOBAL_QUOTA_BYTES:
             raise HTTPException(status_code=400, detail="Per-domain storage quota must be between 64 KB and 1024 MB.")
+        if payload.audit_log_retention_days < 0 or payload.audit_log_retention_days > 3650:
+            raise HTTPException(status_code=400, detail="Audit log retention must be between 0 and 3650 days.")
 
         updates = {
             "domain_admin_audit_log_enabled": "true" if payload.domain_admin_audit_log_enabled else "false",
@@ -3576,6 +3914,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "plus_address_handling_enabled": "true" if payload.plus_address_handling_enabled else "false",
             "plus_address_fallback_override": "true" if payload.plus_address_fallback_override else "false",
             "plus_address_preserve_tag_in_email_var": "true" if payload.plus_address_preserve_tag_in_email_var else "false",
+            "audit_log_retention_days": str(payload.audit_log_retention_days),
         }
         set_app_settings(db, updates)
         _record_audit(
@@ -3595,6 +3934,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "plus_address_handling_enabled": payload.plus_address_handling_enabled,
             "plus_address_fallback_override": payload.plus_address_fallback_override,
             "plus_address_preserve_tag_in_email_var": payload.plus_address_preserve_tag_in_email_var,
+            "audit_log_retention_days": payload.audit_log_retention_days,
         }
 
     # --- Global Admin Only: Backups, Encrypted Export, Schedule & Restore ---
@@ -3630,16 +3970,20 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         db: Session = Depends(get_db),
     ):
         trigger = payload.trigger if payload and payload.trigger in {"manual"} else "manual"
-        meta = await anyio.to_thread.run_sync(lambda: save_backup_to_disk(settings, db_engine, trigger=trigger))
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="backup.create",
-            target=meta["filename"],
-            details={"size_bytes": meta["size_bytes"], "asset_count": meta["asset_count"]},
-        )
-        db.commit()
-        return meta
+
+        def _create_and_audit():
+            m = save_backup_to_disk(settings, db_engine, trigger=trigger)
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="backup.create",
+                target=m["filename"],
+                details={"size_bytes": m["size_bytes"], "asset_count": m["asset_count"]},
+            )
+            db.commit()
+            return m
+
+        return await anyio.to_thread.run_sync(_create_and_audit)
 
     @application.post("/api/admin/backups/export-encrypted")
     async def export_encrypted_backup(
@@ -3654,43 +3998,60 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 detail=f"Passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters long.",
             )
 
+        tmp_dir = Path(tempfile.mkdtemp(prefix="osw-exp-"))
+        tar_path = tmp_dir / "payload.tar.gz"
+        enc_path = tmp_dir / "export.oswbak.enc"
+
         def _build():
-            tar_bytes, manifest = create_backup_archive(
+            manifest = create_backup_archive_to_file(
                 settings,
                 db_engine,
+                tar_path,
                 trigger="encrypted-export",
                 include_env=payload.include_env,
             )
-            enc_bytes = encrypt_backup_bytes(
-                tar_bytes,
+            enc_size = encrypt_backup_file(
+                tar_path,
+                enc_path,
                 payload.passphrase,
                 includes_env=bool(manifest.get("includes_env")),
             )
-            return enc_bytes, manifest
+            tar_path.unlink(missing_ok=True)
+            return enc_size, manifest
 
         try:
-            enc_bytes, manifest = await anyio.to_thread.run_sync(_build)
+            enc_size, manifest = await anyio.to_thread.run_sync(_build)
         except ValueError as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
         stamp = manifest["created_at"].replace(":", "").replace("-", "")
         dl_name = f"opensigweave-full-{stamp}.oswbak.enc"
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="backup.export_encrypted",
-            target=dl_name,
-            details={"includes_env": bool(manifest.get("includes_env")), "size_bytes": len(enc_bytes)},
-        )
-        db.commit()
-        return Response(
-            content=enc_bytes,
+
+        def _audit_export():
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="backup.export_encrypted",
+                target=dl_name,
+                details={"includes_env": bool(manifest.get("includes_env")), "size_bytes": enc_size},
+            )
+            db.commit()
+
+        await anyio.to_thread.run_sync(_audit_export)
+        return FileResponse(
+            enc_path,
             media_type="application/octet-stream",
+            filename=dl_name,
             headers={
                 "Content-Disposition": f'attachment; filename="{dl_name}"',
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
+            background=BackgroundTask(shutil.rmtree, str(tmp_dir), ignore_errors=True),
         )
 
     @application.get("/api/admin/backups/{filename}/download")
@@ -3701,8 +4062,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     ):
         if not is_safe_backup_filename(filename):
             raise HTTPException(status_code=404, detail="Backup not found")
-        target_path = (settings.backups_dir / filename).resolve()
-        if not str(target_path).startswith(str(settings.backups_dir.resolve())) or not target_path.is_file():
+        backups_root = settings.backups_dir.resolve()
+        target_path = (backups_root / filename).resolve()
+        if backups_root not in target_path.parents or not target_path.is_file():
             raise HTTPException(status_code=404, detail="Backup not found")
         _record_audit(db, actor_email=ctx.email, action="backup.download", target=filename)
         db.commit()
@@ -3722,8 +4084,9 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     ):
         if not is_safe_backup_filename(filename):
             raise HTTPException(status_code=404, detail="Backup not found")
-        target_path = (settings.backups_dir / filename).resolve()
-        if not str(target_path).startswith(str(settings.backups_dir.resolve())) or not target_path.is_file():
+        backups_root = settings.backups_dir.resolve()
+        target_path = (backups_root / filename).resolve()
+        if backups_root not in target_path.parents or not target_path.is_file():
             raise HTTPException(status_code=404, detail="Backup not found")
         target_path.unlink(missing_ok=True)
         _record_audit(db, actor_email=ctx.email, action="backup.delete", target=filename)
@@ -3775,23 +4138,41 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "retention_count": payload.retention_count,
         }
 
-    async def _load_backup_input_bytes(
+    async def _load_backup_input_path(
         file: Optional[UploadFile],
         stored_filename: Optional[str],
-    ) -> tuple[bytes, str]:
+    ) -> tuple[Path, str, Optional[Path]]:
         if file is not None and file.filename:
-            raw_bytes = await file.read(settings.max_backup_upload_bytes + 1)
-            if len(raw_bytes) > settings.max_backup_upload_bytes:
-                raise HTTPException(status_code=413, detail="Uploaded backup archive exceeds maximum size limit.")
-            return raw_bytes, Path(file.filename).name[:120]
+            fd, tmp_name = tempfile.mkstemp(prefix="osw-upload-", suffix=".bak")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            total = 0
+            try:
+                with tmp_path.open("wb") as out_f:
+                    while True:
+                        chunk = await file.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > settings.max_backup_upload_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail="Uploaded backup archive exceeds maximum size limit.",
+                            )
+                        await anyio.to_thread.run_sync(out_f.write, chunk)
+                return tmp_path, Path(file.filename).name[:120], tmp_path
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
         if stored_filename:
             if not is_safe_backup_filename(stored_filename):
                 raise HTTPException(status_code=404, detail="Stored backup not found.")
-            target_path = (settings.backups_dir / stored_filename).resolve()
-            if not str(target_path).startswith(str(settings.backups_dir.resolve())) or not target_path.is_file():
+            backups_root = settings.backups_dir.resolve()
+            target_path = (backups_root / stored_filename).resolve()
+            exists = await anyio.to_thread.run_sync(target_path.is_file)
+            if backups_root not in target_path.parents or not exists:
                 raise HTTPException(status_code=404, detail="Stored backup not found.")
-            raw_bytes = await anyio.to_thread.run_sync(target_path.read_bytes)
-            return raw_bytes, stored_filename
+            return target_path, stored_filename, None
         raise HTTPException(status_code=400, detail="Provide either an uploaded backup archive or a stored_filename.")
 
     @application.post("/api/admin/backups/inspect")
@@ -3804,13 +4185,16 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _csrf: None = Depends(verify_csrf),
     ):
         _enforce_rate_limit(request, "backup_restore", ctx.email, 10, 300)
-        raw_bytes, _source_label = await _load_backup_input_bytes(file, stored_filename)
+        archive_path, _source_label, cleanup_path = await _load_backup_input_path(file, stored_filename)
         try:
             info = await anyio.to_thread.run_sync(
-                lambda: inspect_backup_archive(settings, raw_bytes, passphrase=passphrase)
+                lambda: inspect_backup_archive(settings, archive_path, passphrase=passphrase)
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            if cleanup_path is not None:
+                cleanup_path.unlink(missing_ok=True)
         return JSONResponse(content=info, headers={"Cache-Control": "no-store"})
 
     @application.post("/api/admin/backups/restore")
@@ -3826,40 +4210,53 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         db: Session = Depends(get_db),
     ):
         _enforce_rate_limit(request, "backup_restore", ctx.email, 10, 300)
-        raw_bytes, source_label = await _load_backup_input_bytes(file, stored_filename)
+        archive_path, source_label, cleanup_path = await _load_backup_input_path(file, stored_filename)
+
+        # Close the request-scoped session BEFORE replacing the SQLite DB file so
+        # post-restore hydration and audit logging never touch an unlinked pre-restore inode.
+        await anyio.to_thread.run_sync(db.close)
 
         try:
-            result = await anyio.to_thread.run_sync(
-                lambda: restore_backup_archive(
-                    settings,
-                    db_engine,
-                    raw_bytes,
-                    passphrase=passphrase,
-                    restore_branding=restore_branding,
-                    restore_env=restore_env,
+            try:
+                result = await anyio.to_thread.run_sync(
+                    lambda: restore_backup_archive(
+                        settings,
+                        db_engine,
+                        archive_path,
+                        passphrase=passphrase,
+                        restore_branding=restore_branding,
+                        restore_env=restore_env,
+                    )
                 )
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            if cleanup_path is not None:
+                cleanup_path.unlink(missing_ok=True)
 
         branding_cache.invalidate()
+        invalidate_app_settings_cache(db_engine)
         ak_client: AuthentikClient = application.state.authentik_client
-        ak_client._cache.clear()
-        _hydrate_runtime_authentik_token(db, ak_client)
+        ak_client.invalidate_all(mark_roles=False)
+        ak_client._stale_cache.clear()
 
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="backup.restore",
-            target=source_label,
-            details={
-                "pre_restore_backup": result["pre_restore_backup"],
-                "branding_restored": result["branding_restored"],
-                "env_restored": result["env_restored"],
-            },
-        )
-        db.commit()
+        def _post_restore_sync():
+            with session_local() as fresh_db:
+                _hydrate_runtime_secrets(fresh_db, ak_client, application.state)
+                _record_audit(
+                    fresh_db,
+                    actor_email=ctx.email,
+                    action="backup.restore",
+                    target=source_label,
+                    details={
+                        "pre_restore_backup": result["pre_restore_backup"],
+                        "branding_restored": result["branding_restored"],
+                        "env_restored": result["env_restored"],
+                    },
+                )
+                fresh_db.commit()
 
+        await anyio.to_thread.run_sync(_post_restore_sync)
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     # --- Global Admin Only: Self-Updates ---
@@ -3869,7 +4266,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         _ctx: AccessContext = Depends(require_global_admin_ctx),
         db: Session = Depends(get_db),
     ):
-        cfg = get_app_settings(db)
+        cfg = await anyio.to_thread.run_sync(get_app_settings, db)
         configured_channel = cfg.get("update_channel", "stable")
         effective = channel or configured_channel
         if settings.deploy_mode == "docker":
@@ -3887,7 +4284,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         db: Session = Depends(get_db),
     ):
         _enforce_rate_limit(request, "update_check", ctx.email, 15, 300)
-        cfg = get_app_settings(db)
+        cfg = await anyio.to_thread.run_sync(get_app_settings, db)
         configured_channel = cfg.get("update_channel", "stable")
         effective = channel or configured_channel
         if settings.deploy_mode == "docker":
@@ -3947,14 +4344,17 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             except Exception as exc:
                 raise HTTPException(status_code=502, detail=str(exc))
 
-            _record_audit(
-                db,
-                actor_email=ctx.email,
-                action="updates.webhook.trigger",
-                target=clean_ref,
-                details={"pre_update_backup": pre_bak["filename"]},
-            )
-            db.commit()
+            def _audit_webhook():
+                _record_audit(
+                    db,
+                    actor_email=ctx.email,
+                    action="updates.webhook.trigger",
+                    target=clean_ref,
+                    details={"pre_update_backup": pre_bak["filename"]},
+                )
+                db.commit()
+
+            await anyio.to_thread.run_sync(_audit_webhook)
             return {"status": "webhook_triggered", "pre_update_backup": pre_bak["filename"], **hook_res}
 
         # Bare-metal systemd updater flow
@@ -3973,15 +4373,118 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 pre_update_backup=pre_bak["filename"],
             )
         )
-        _record_audit(
-            db,
-            actor_email=ctx.email,
-            action="updates.apply.queue",
-            target=clean_ref,
-            details={"channel": chan, "pre_update_backup": pre_bak["filename"]},
-        )
-        db.commit()
+
+        def _audit_queue():
+            _record_audit(
+                db,
+                actor_email=ctx.email,
+                action="updates.apply.queue",
+                target=clean_ref,
+                details={"channel": chan, "pre_update_backup": pre_bak["filename"]},
+            )
+            db.commit()
+
+        await anyio.to_thread.run_sync(_audit_queue)
         return {"status": "queued", "pre_update_backup": pre_bak["filename"], "request": req_payload}
+
+    # --- Authentik Webhook Cache Invalidation ---
+    def _extract_emails_from_webhook_payload(payload: Any) -> list[str]:
+        candidates: list[str] = []
+
+        def _collect(obj: Any, depth: int = 0) -> None:
+            if depth > 6:
+                return
+            if isinstance(obj, str):
+                if "@" in obj and len(obj) <= 254:
+                    candidates.append(obj)
+            elif isinstance(obj, list):
+                for item in obj[:100]:
+                    _collect(item, depth + 1)
+            elif isinstance(obj, dict):
+                for key in ("email", "user_email", "event_user_email", "target_email", "emails"):
+                    if key in obj:
+                        _collect(obj[key], depth + 1)
+                for nested_key in ("user", "model", "context", "event", "target", "data"):
+                    if nested_key in obj:
+                        _collect(obj[nested_key], depth + 1)
+
+        _collect(payload)
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in candidates:
+            try:
+                em = normalize_email(raw)
+            except ValueError:
+                continue
+            if em not in seen:
+                seen.add(em)
+                normalized.append(em)
+        return normalized
+
+    @application.post("/api/webhooks/authentik")
+    async def authentik_cache_webhook(
+        request: Request,
+        db: Session = Depends(get_db),
+    ):
+        client_ip = request.client.host if request.client else "unknown"
+        _enforce_rate_limit(request, "authentik_webhook", client_ip, 120, 60)
+
+        expected_secret = settings.authentik_webhook_secret or getattr(application.state, "runtime_webhook_secret", "")
+        if not expected_secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentik webhook secret is not configured.",
+            )
+
+        provided_secret = ""
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            provided_secret = auth_header[7:].strip()
+        if not provided_secret:
+            provided_secret = request.headers.get("x-webhook-secret", "").strip()
+
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook secret")
+
+        raw_body = await request.body()
+        if len(raw_body) > 65536:
+            raise HTTPException(status_code=413, detail="Webhook payload exceeds maximum size.")
+        try:
+            payload = json.loads(raw_body.decode("utf-8") or "{}")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON webhook payload.") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
+
+        emails = _extract_emails_from_webhook_payload(payload)
+        model_name = str(
+            payload.get("model_name")
+            or (payload.get("context", {}) or {}).get("model", {}).get("model_name", "")
+            if isinstance(payload.get("context"), dict)
+            else payload.get("model_name", "")
+        ).strip().lower()
+        clear_all = bool(payload.get("clear_all")) or ("group" in model_name) or (not emails)
+
+        ak_client: AuthentikClient = application.state.authentik_client
+        if clear_all:
+            ak_client.invalidate_all(mark_roles=True)
+        for em in emails:
+            ak_client.invalidate(em, mark_role=True)
+
+        def _audit_webhook_event():
+            if clear_all:
+                set_app_settings(db, {"roles_invalidated_at": f"{time.time():.6f}"})
+            _record_audit(
+                db,
+                actor_email="authentik-webhook",
+                action="authentik.webhook.invalidate",
+                target="*" if clear_all else (emails[0] if emails else "*"),
+                details={"cleared_all": clear_all, "email_count": len(emails), "emails": emails[:20]},
+            )
+            db.commit()
+
+        await anyio.to_thread.run_sync(_audit_webhook_event)
+        return {"status": "ok", "invalidated_emails": emails, "cleared_all": clear_all}
 
     # ==========================================
     # THE RSPAMD COMPILATION ENGINE
@@ -4014,6 +4517,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
     async def get_rspamd_signature(
         email: str,
         is_reply: bool = Query(False),
+        cid: bool = Query(False),
         _key_ok: None = Depends(verify_engine_key),
         db: Session = Depends(get_db),
     ):
@@ -4032,6 +4536,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             override_obj,
             is_reply=is_reply,
         )
+        embed_inline = bool(getattr(domain_obj, "embed_inline_images", False)) if domain_obj else False
         if not should_compile:
             return {
                 "html": "",
@@ -4039,6 +4544,8 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
                 "inject_on_replies": bool(domain_obj.inject_on_replies) if domain_obj else False,
                 "trim_whitespace": bool(domain_obj.trim_whitespace) if domain_obj else True,
                 "strip_device_signatures": bool(domain_obj.strip_device_signatures) if domain_obj else False,
+                "embed_inline_images": embed_inline,
+                "inline_images": [],
             }
 
         custom_attrs = parse_custom_attributes(domain_obj)
@@ -4060,12 +4567,25 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             base_source=source,
         )
 
+        out_html = compiled["html"]
+        inline_images: list[dict[str, str]] = []
+        if embed_inline and cid and out_html:
+            out_html, inline_images = await anyio.to_thread.run_sync(
+                lambda: extract_and_rewrite_cid_images(
+                    out_html,
+                    settings.assets_dir,
+                    app_base_url=settings.app_base_url,
+                )
+            )
+
         return {
-            "html": compiled["html"],
+            "html": out_html,
             "text": compiled["text"],
             "inject_on_replies": bool(domain_obj.inject_on_replies),
             "trim_whitespace": bool(domain_obj.trim_whitespace),
             "strip_device_signatures": bool(domain_obj.strip_device_signatures),
+            "embed_inline_images": embed_inline,
+            "inline_images": inline_images,
         }
 
     return application

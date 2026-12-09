@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: Validate shell updater scripts & frontend JS syntax
+        run: |
+          bash -n scripts/opensigweave-update.sh scripts/install-updater.sh
+          node --check static/js/app.js
+
+      - name: Verify @alpinejs/csp template expression compatibility
+        run: |
+          SECRET_KEY="ci-test-secret-key-at-least-32-characters-long" python - <<'PY'
+          import json, tempfile, time, subprocess
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from fastapi.testclient import TestClient
+          from main import create_app
+          from tests.test_opensigweave import build_test_settings, set_auth_session
+
+          with tempfile.TemporaryDirectory() as tmp:
+              settings = build_test_settings(Path(tmp))
+              app = create_app(custom_settings=settings)
+              with TestClient(app) as client:
+                  set_auth_session(client, email="ci-admin@example.com", is_admin=True, is_user=True, roles_verified_at=time.time())
+                  resp = client.get("/")
+                  assert resp.status_code == 200
+                  csp = resp.headers.get("content-security-policy", "")
+                  assert "script-src 'self'" in csp and "'unsafe-eval'" not in csp
+                  html = resp.text
+
+          class Inspector(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.alpine_exprs = []
+              def handle_starttag(self, tag, attrs):
+                  for k, v in attrs:
+                      kl = k.lower()
+                      if (kl.startswith("x-") or kl.startswith(":") or kl.startswith("@")) and kl not in ("x-cloak", "x-ignore", "x-transition") and not kl.startswith("x-transition."):
+                          self.alpine_exprs.append((tag, kl, v or ""))
+
+          parser = Inspector()
+          parser.feed(html)
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+              json.dump(parser.alpine_exprs, tf)
+              tf_path = tf.name
+
+          node_script = r'''
+          const fs = require("fs");
+          const vm = require("vm");
+          const alpineCode = fs.readFileSync("static/vendor/alpine.min.js", "utf8");
+          const exprs = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const jtMarker = "function Jt(e){try{let r=new Wt(e).tokenize(),n=new Gt(r).parse(),s=new Yt;";
+          if (!alpineCode.includes(jtMarker)) throw new Error("Missing @alpinejs/csp parser marker");
+          const fakeEl = {
+              style: {}, setAttribute(){}, getAttribute(){return null}, removeAttribute(){},
+              hasAttribute(){return false}, addEventListener(){}, removeEventListener(){},
+              dispatchEvent(){}, querySelector(){return null}, querySelectorAll(){return []},
+              contains(){return false}, cloneNode(){return fakeEl},
+          };
+          const sandbox = {
+              window: null,
+              document: {
+                  readyState: "loading", addEventListener(){}, dispatchEvent(){},
+                  querySelector(){return null}, querySelectorAll(){return []},
+                  createElement(){return fakeEl}, createTreeWalker(){return {nextNode(){return null}}},
+                  documentElement: fakeEl, body: fakeEl, currentScript: null,
+              },
+              MutationObserver: class { observe(){} disconnect(){} takeRecords(){return []} },
+              HTMLIFrameElement: class {}, HTMLScriptElement: class {}, SVGScriptElement: class {},
+              Document: class {}, CSSStyleDeclaration: class {}, DOMStringMap: class {},
+              DOMTokenList: class {}, NamedNodeMap: class {}, Element: class {}, HTMLElement: class {},
+              Node: class {}, CustomEvent: class {}, Event: class {}, EventTarget: class {},
+              console, setTimeout, clearTimeout, queueMicrotask, Promise, Error, SyntaxError, TypeError,
+              WeakMap, WeakSet, Map, Set, Proxy, Reflect, Object, Array, String, Number, Boolean, Symbol, Math, JSON, Intl,
+          };
+          sandbox.window = sandbox; sandbox.globalThis = sandbox; sandbox.self = sandbox;
+          vm.runInNewContext(alpineCode.replace(jtMarker, "globalThis.__alpineParseTest = Jt;" + jtMarker), sandbox);
+          for (const [tag, attr, rawVal] of exprs) {
+              let toParse = rawVal;
+              if (attr === "x-for") {
+                  const m = rawVal.match(/^\s*(?:([a-zA-Z_$][\w$]*)|\(\s*[a-zA-Z_$][\w$]*(?:\s*,\s*[a-zA-Z_$][\w$]*){0,2}\s*\))\s+(?:in|of)\s+([\s\S]+)$/);
+                  if (!m) throw new Error(`Invalid x-for on ${tag}: ${rawVal}`);
+                  toParse = m[2].trim();
+              } else if (attr === "x-data" && (!rawVal || rawVal.trim() === "")) {
+                  continue;
+              }
+              sandbox.__alpineParseTest(toParse);
+          }
+          console.log(`Validated ${exprs.length} @alpinejs/csp expressions cleanly.`);
+          '''
+          try:
+              subprocess.run(["node", "-e", node_script, tf_path], check=True)
+          finally:
+              Path(tf_path).unlink(missing_ok=True)
+          PY
