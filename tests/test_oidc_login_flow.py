@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,8 +22,13 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 
-from main import create_app
-from tests.test_opensigweave import build_test_settings
+# main.py builds its app at import time and needs these; importing tests.test_opensigweave
+# (which also sets them) is not guaranteed to happen first, e.g. in CI collection order.
+os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-32-characters-long-1234")
+os.environ.setdefault("ENGINE_API_KEY", "test-engine-api-key-super-secret-value")
+
+from main import create_app  # noqa: E402
+from tests.test_opensigweave import build_test_settings  # noqa: E402
 
 SLUG = "opensigweave"
 CLIENT_ID = "test-client"
