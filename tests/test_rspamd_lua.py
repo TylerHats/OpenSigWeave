@@ -120,6 +120,7 @@ def load_opensigweave_lua(
     api_response: dict[str, Any] | None = None,
     with_to_utf8: Any = None,
     cache_ttl: int = 0,
+    extra_opts: dict[bytes, Any] | None = None,
 ) -> tuple[LuaRuntime, Any, list[dict[str, Any]], list[bytes]]:
     lua = LuaRuntime(encoding=None, unpack_returned_tuples=True)
     logs: list[bytes] = []
@@ -203,6 +204,7 @@ def load_opensigweave_lua(
                     b"api_url": b"http://opensigweave.local:8085/api/signature",
                     b"api_key": b"test-engine-key-secret",
                     b"cache_ttl": int(cache_ttl),
+                    **(extra_opts or {}),
                 }
             ),
             b"register_symbol": lambda _self, _def: None,
@@ -1026,3 +1028,19 @@ def test_lua_cid_size_budget_skips_injection_over_max_message_size() -> None:
     assert mod[b"inject_signature"](task) is True
     assert len(http_calls) == 1
     assert task.updated_message is None  # Skipped cleanly so MTA message_size_limit isn't exceeded
+
+
+def test_lua_inline_cid_disabled_via_boolean_false_config_option() -> None:
+    """`inline_cid_enabled = false` in local.d/opensigweave.conf must disable CID embedding (UCL gives a boolean)."""
+
+    def request_url(extra_opts):
+        lua, mod, http_calls, _ = load_opensigweave_lua(extra_opts=extra_opts)
+        task = _MockTask(lua, headers={"Content-Type": b"text/plain"}, raw_body=b"Short body\r\n")
+        assert mod[b"inject_signature"](task) is True
+        assert len(http_calls) == 1
+        return http_calls[0]["url"]
+
+    assert b"&cid=true" in request_url({})
+    assert b"&cid=true" not in request_url({b"inline_cid_enabled": False})
+    assert b"&cid=true" not in request_url({b"inline_cid_enabled": b"false"})
+    assert b"&cid=true" in request_url({b"inline_cid_enabled": True})

@@ -41,10 +41,12 @@ local function parse_bool_opt(val, default_val)
     return default_val
 end
 
-local INLINE_CID_ENABLED = parse_bool_opt(
-    opts.inline_cid_enabled ~= nil and opts.inline_cid_enabled or os.getenv("OPENSIGWEAVE_INLINE_CID"),
-    true
-)
+-- Do not write this as `a ~= nil and a or b`: that discards an explicit boolean `false` from the config file.
+local inline_cid_opt = opts.inline_cid_enabled
+if inline_cid_opt == nil then
+    inline_cid_opt = os.getenv("OPENSIGWEAVE_INLINE_CID")
+end
+local INLINE_CID_ENABLED = parse_bool_opt(inline_cid_opt, true)
 
 local sig_cache = {}
 local sig_cache_count = 0
