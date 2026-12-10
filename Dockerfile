@@ -11,6 +11,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Pick up Debian security fixes published after the base image was built (OpenSSL, glibc, etc.).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN addgroup --system opensigweave && adduser --system --ingroup opensigweave opensigweave
 
 COPY requirements.txt ./
