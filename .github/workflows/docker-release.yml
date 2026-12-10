@@ -1,0 +1,114 @@
+# Builds and publishes the multi-arch (linux/amd64 + linux/arm64) image to Docker Hub
+# whenever a GitHub Release is published.
+#
+# Required repository secret:   DOCKERHUB_TOKEN     (Docker Hub access token, Read & Write scope)
+# Optional repository secret:   DOCKERHUB_USERNAME  (defaults to "tylerhats")
+#
+# Tags pushed for release v1.2.3:  v1.2.3, v1.2, v1, and `latest` (stable releases only;
+# pre-releases such as v1.2.3-rc.1 only get their exact tag).
+name: Docker Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and publish (e.g. v1.2.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: tylerhats/opensigweave
+
+jobs:
+  publish:
+    name: Build and push multi-arch image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-$INPUT_TAG}"
+          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$tag' is not a semantic version tag (expected something like v1.2.3 or v1.2.3-rc.1)."
+            exit 1
+          fi
+          latest=true
+          if [[ "$tag" == *-* || "$RELEASE_PRERELEASE" == "true" ]]; then latest=false; fi
+          {
+            echo "tag=$tag"
+            echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check Docker Hub credentials
+        env:
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DH_TOKEN" ]; then
+            echo "::error::The DOCKERHUB_TOKEN repository secret is not set. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Resolve commit
+        id: commit
+        run: echo "sha7=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME || 'tylerhats' }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Generate tags and OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern=v{{version}},value=${{ steps.tag.outputs.tag }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ steps.tag.outputs.tag }}
+            type=semver,pattern=v{{major}},value=${{ steps.tag.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.tag.outputs.latest == 'true' }}
+
+      - name: Build and push (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_COMMIT=${{ steps.commit.outputs.sha7 }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
