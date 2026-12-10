@@ -1,0 +1,57 @@
+# Weekly vulnerability scan of the published Docker Hub image (tylerhats/opensigweave:latest),
+# for both linux/amd64 and linux/arm64. Results are uploaded as SARIF to the repository's
+# Security tab (code scanning), one category per architecture.
+#
+# This is for alerting only: findings never fail the job.
+name: Trivy Image Scan
+
+on:
+  schedule:
+    - cron: "17 8 * * 1" # Mondays 08:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trivy-image-scan
+  cancel-in-progress: false
+
+env:
+  IMAGE: tylerhats/opensigweave:latest
+
+jobs:
+  scan:
+    name: Scan ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan published image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: ${{ matrix.platform }}
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: sarif
+          output: trivy-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Upload SARIF to the Security tab
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}.sarif
+          category: trivy-image-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}

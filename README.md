@@ -77,7 +77,7 @@ New outbound messages are supported across **all** mail clients, with automatic 
 
 Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.3.0`).
 
-> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub as `tylerhats/opensigweave:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
+> **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/opensigweave`) and GitHub Container Registry (`ghcr.io/tylerhats/opensigweave`) with the same tags: `:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
 1. **Generate required secrets and create `.env`:**
    ```bash
