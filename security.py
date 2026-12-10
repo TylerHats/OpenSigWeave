@@ -134,8 +134,8 @@ RESERVED_TEMPLATE_KEYS: set[str] = {
     "domain_name",
 }
 
-_BODY_EXTRACT_RE = re.compile(r"<body[^>]*>(.*?)</body>", re.IGNORECASE | re.DOTALL)
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_BODY_OPEN_RE = re.compile(r"<body", re.IGNORECASE)
+_BODY_CLOSE_RE = re.compile(r"</body>", re.IGNORECASE)
 _TAG_ATTRS_RE_PART = r'(?:"[^"]*"|\'[^\']*\'|[^>"\'])*'
 _OPEN_TAG_RE = re.compile(rf"<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+{_TAG_ATTRS_RE_PART})?/?>")
 TEMPLATE_TOKEN_WS = r"(?:\s|&[nN][bB][sS][pP];|&#0*160;|&#[xX]0*[aA]0;)"
@@ -234,17 +234,53 @@ def normalize_template_tokens(raw_html: str) -> str:
     )
 
 
+def _extract_body_inner(html: str) -> Optional[str]:
+    """Return the content between the first <body ...> and the next </body>, or None.
+
+    Same result as ``<body[^>]*>(.*?)</body>`` but linear-time; the regex
+    backtracked polynomially on inputs with many unclosed tags (CodeQL
+    py/polynomial-redos).
+    """
+    open_match = _BODY_OPEN_RE.search(html)
+    if not open_match:
+        return None
+    gt = html.find(">", open_match.end())
+    if gt == -1:
+        return None
+    close_match = _BODY_CLOSE_RE.search(html, gt + 1)
+    if not close_match:
+        return None
+    return html[gt + 1:close_match.start()]
+
+
+def _strip_html_comments(html: str) -> str:
+    """Remove ``<!-- ... -->`` comments in linear time (same result as ``<!--.*?-->``)."""
+    parts: list[str] = []
+    pos = 0
+    while True:
+        start = html.find("<!--", pos)
+        if start == -1:
+            break
+        end = html.find("-->", start + 4)
+        if end == -1:
+            break
+        parts.append(html[pos:start])
+        pos = end + 3
+    parts.append(html[pos:])
+    return "".join(parts)
+
+
 def sanitize_signature_html(raw_html: str, *, preserve_templates: bool = True) -> str:
     """Sanitize email signature HTML using an allowlist and optional template-token protection."""
     if not raw_html:
         return ""
 
     working = raw_html
-    body_match = _BODY_EXTRACT_RE.search(working)
-    if body_match:
-        working = body_match.group(1)
+    body_inner = _extract_body_inner(working)
+    if body_inner is not None:
+        working = body_inner
 
-    working = _COMMENT_RE.sub("", working)
+    working = _strip_html_comments(working)
 
     attr_tokens: list[str] = []
     block_tokens: list[str] = []
@@ -287,7 +323,7 @@ def sanitize_signature_html(raw_html: str, *, preserve_templates: bool = True) -
             cleaned = cleaned.replace(f"<!--OSW_BLK_{idx}-->", orig)
         for idx, orig in enumerate(attr_tokens):
             cleaned = cleaned.replace(f"__OSW_ATTR_{idx}__", orig)
-        cleaned = _COMMENT_RE.sub("", cleaned)
+        cleaned = _strip_html_comments(cleaned)
 
     return cleaned.strip()
 
