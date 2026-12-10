@@ -131,6 +131,21 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Wait for the pushed image to be readable on GHCR
+        # GHCR can briefly return 404 for a just-pushed digest, which made the
+        # provenance upload below fail once (OpenSigWeave v3.3.1, first attempt).
+        env:
+          IMAGE_REF: ghcr.io/tylerhats/opensigweave@${{ steps.push.outputs.digest }}
+        run: |
+          for i in $(seq 1 12); do
+            if docker buildx imagetools inspect "$IMAGE_REF" >/dev/null 2>&1; then
+              exit 0
+            fi
+            echo "Image not readable on GHCR yet (attempt $i/12); retrying in 5s..."
+            sleep 5
+          done
+          echo "::warning::$IMAGE_REF still not readable after 60s; trying the attestation anyway."
+
       - name: Attest build provenance (GHCR)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
