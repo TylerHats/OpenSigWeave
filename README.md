@@ -320,6 +320,9 @@ server {
 | `SESSION_ROLE_REVALIDATE_SECONDS` / `SESSION_ROLE_GRACE_SECONDS` | No | `60` / `300` | Live Authentik group/active-status revalidation interval and fail-closed admin grace window for active sessions. |
 | `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik group names controlling portal roles. |
 | `FORWARDED_ALLOW_IPS` | Reverse Proxy | `127.0.0.1` | Comma-separated proxy IPs/CIDRs trusted by Uvicorn `--proxy-headers` (e.g., `127.0.0.1,172.16.0.0/12` in Docker so caller IPs/rate limits work accurately). |
+| `DATABASE_URL` | No | `sqlite:///<DATA_DIR>/opensigweave.db` | SQLAlchemy database URL. **Only file-backed SQLite is supported in practice**: schema migrations use SQLite `PRAGMA`s and the backup/restore feature requires a SQLite file. Other backends (e.g. PostgreSQL) would also need a driver that is not shipped in the image, so leave this unset unless you know you need to relocate the SQLite file. |
+| `LOG_LEVEL` | No | `INFO` | Python log level for the app (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). Case-insensitive. |
+| `OPENSIGWEAVE_INLINE_CID` | No | `true` | **Read by the Rspamd plugin (`rspamd/opensigweave.lua`), not by the OpenSigWeave app.** Set it on the `rspamd-mailcow` container (like `OPENSIGWEAVE_API_URL` / `OPENSIGWEAVE_API_KEY`) to enable (`1`/`true`/`yes`/`on`) or disable (`0`/`false`/`no`/`off`) inline CID logo embedding globally. The `inline_cid_enabled` option in `local.d/opensigweave.conf` takes precedence over this variable. |
 
 ---
 

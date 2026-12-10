@@ -117,6 +117,9 @@ docker run -d \
 | `SESSION_ROLE_REVALIDATE_SECONDS` / `SESSION_ROLE_GRACE_SECONDS` | No | `60` / `300` | Live Authentik role/active revalidation interval and fail-closed admin grace window. |
 | `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik groups governing portal access. |
 | `FORWARDED_ALLOW_IPS` | Reverse Proxy | `127.0.0.1` | Trusted proxy IPs/CIDRs for Uvicorn `--proxy-headers` (e.g., `127.0.0.1,172.16.0.0/12` on Docker bridges; run `--workers 1`). |
+| `DATABASE_URL` | No | `sqlite:///data/opensigweave.db` | SQLAlchemy URL. Only file-backed SQLite is supported (migrations and backup/restore depend on it); the default under `/data` is what you want in Docker. |
+| `LOG_LEVEL` | No | `INFO` | App log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
+| `OPENSIGWEAVE_INLINE_CID` | No | `true` | Rspamd-side setting (read by `rspamd/opensigweave.lua` on the `rspamd-mailcow` container, not by this container): globally enable/disable inline CID logo embedding. `inline_cid_enabled` in `local.d/opensigweave.conf` overrides it. |
 
 ---
 
