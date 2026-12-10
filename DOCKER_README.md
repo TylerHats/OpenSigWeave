@@ -8,7 +8,8 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
 
 ## Available Tags
 
-* `tylerhats/opensigweave:latest` — Latest stable release (`v3.3.1`)
+* `tylerhats/opensigweave:latest` — Latest stable release (`v3.3.2`)
+* `tylerhats/opensigweave:v3.3.2` — Pinned v3.3.2 release
 * `tylerhats/opensigweave:v3.3.1` — Pinned v3.3.1 release
 * `tylerhats/opensigweave:v3.3.0` — Pinned v3.3.0 release
 * `tylerhats/opensigweave:v3.2.1` — Pinned v3.2.1 release
@@ -139,4 +140,4 @@ OpenSigWeave includes a companion Rspamd Lua plugin (`rspamd/opensigweave.lua`) 
 For full setup guides (Nginx reverse proxy, Authentik configuration, Mailcow Rspamd Lua setup, conditional template syntax, and upgrading from v2.x/v3.x), visit the GitHub repository:
 
 * [GitHub Repository & Full Documentation](https://github.com/TylerHats/OpenSigWeave)
-* [Release v3.3.1 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.1)
+* [Release v3.3.2 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.2)
