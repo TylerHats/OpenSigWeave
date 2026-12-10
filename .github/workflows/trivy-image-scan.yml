@@ -48,6 +48,7 @@ jobs:
           output: trivy-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}.sarif
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          limit-severities-for-sarif: true # keep the Security tab limited to CRITICAL/HIGH
           exit-code: "0"
 
       - name: Upload SARIF to the Security tab
