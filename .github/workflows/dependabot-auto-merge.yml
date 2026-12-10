@@ -1,0 +1,74 @@
+# Auto-merges low-risk Dependabot pull requests once the required status
+# checks on `main` (see the repository ruleset) have passed.
+#
+#   - patch and minor updates, and grouped updates that contain no major bump
+#   - security updates (any version bump that fixes a known advisory)
+#
+# Major updates are never auto-merged; the workflow leaves a comment so they
+# can be reviewed by hand. Docker base-image bumps are also left for review.
+#
+# This uses the `pull_request` trigger (not `pull_request_target`), so it never
+# runs with secrets for fork pull requests, and it only acts on PRs opened by
+# Dependabot from branches in this repository.
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge for safe updates
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether this update is safe to auto-merge
+        id: decide
+        env:
+          DEPS: ${{ steps.metadata.outputs.updated-dependencies-json }}
+          GHSA: ${{ steps.metadata.outputs.ghsa-id }}
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+        run: |
+          set -euo pipefail
+          merge=false
+          reason="This update includes a major (or unclassified) version bump."
+          if [ -n "${GHSA}" ]; then
+            merge=true
+            reason="Security update (${GHSA})."
+          elif [ "${ECOSYSTEM}" = "docker" ]; then
+            reason="Docker base-image updates are reviewed by hand, because the image build is not a required check."
+          elif [ "$(echo "${DEPS}" | jq 'length > 0 and all(.[]; .updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")')" = "true" ]; then
+            merge=true
+            reason="Patch/minor update with no major bumps."
+          fi
+          echo "merge=${merge}" >> "$GITHUB_OUTPUT"
+          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+          echo "${reason}"
+
+      - name: Enable auto-merge (squash)
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr merge --auto --squash "$PR_URL"
+
+      - name: Flag for manual review
+        if: steps.decide.outputs.merge != 'true' && github.event.action == 'opened'
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: |
+          gh pr comment "$PR_URL" --body "Not auto-merged: ${REASON} Please review this one manually."
