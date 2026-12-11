@@ -20,7 +20,11 @@ RUN apt-get update \
 RUN addgroup --system opensigweave && adduser --system --ingroup opensigweave opensigweave
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# pip is only needed at build time. Removing it (and ensurepip) keeps pip's vendored urllib3, msgpack
+# and pkg_resources copies out of the runtime image. Docker installs update by pulling a new image.
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.*/ensurepip
 
 COPY . .
 
