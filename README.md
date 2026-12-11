@@ -9,7 +9,7 @@
     <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.3"><img src="https://img.shields.io/badge/Release-v3.3.3-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.3.3" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
-    <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
+    <img src="https://img.shields.io/badge/Backend-Python%203.13%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.13 FastAPI" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0" /></a>
   </p>
 </div>
@@ -69,13 +69,13 @@ New outbound messages are supported across **all** mail clients, with automatic 
 * An active **Authentik** instance (OIDC Application + read-only Service Account API token)
 * An active **Rspamd / Mailcow** deployment
 * A Reverse Proxy (**Nginx**, **Caddy**, **Traefik**, etc.) terminating HTTPS
-* **Docker** (multi-arch `linux/amd64` & `linux/arm64` images) **or** Python 3.10+ for bare-metal / LXC systemd installs
+* **Docker** (multi-arch `linux/amd64` & `linux/arm64` images) **or** Python 3.11+ for bare-metal / LXC systemd installs (the pinned FastAPI, Uvicorn and SQLAlchemy releases require 3.11+)
 
 ---
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.3.3`), and mirrored to GitHub Container Registry at `ghcr.io/tylerhats/opensigweave`.
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest`, `v3.3.3`, and the rolling `v3.3` / `v3` tags), and mirrored to GitHub Container Registry at `ghcr.io/tylerhats/opensigweave`.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/opensigweave`) and GitHub Container Registry (`ghcr.io/tylerhats/opensigweave`) with the same tags: `:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
