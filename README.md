@@ -6,7 +6,7 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.2"><img src="https://img.shields.io/badge/Release-v3.3.2-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.3.2" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.3"><img src="https://img.shields.io/badge/Release-v3.3.3-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.3.3" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
     <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
     <img src="https://img.shields.io/badge/Backend-Python%203.12%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.12 FastAPI" />
@@ -75,7 +75,7 @@ New outbound messages are supported across **all** mail clients, with automatic 
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.3.2`), and mirrored to GitHub Container Registry at `ghcr.io/tylerhats/opensigweave`.
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest` and `v3.3.3`), and mirrored to GitHub Container Registry at `ghcr.io/tylerhats/opensigweave`.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/opensigweave`) and GitHub Container Registry (`ghcr.io/tylerhats/opensigweave`) with the same tags: `:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
@@ -344,7 +344,7 @@ server {
 
 ---
 
-## 🔄 Upgrading to v3.3.2
+## 🔄 Upgrading to v3.3.3
 
 1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema **v7** (`delegated_access`, `asset_domains`, `app_settings`, `local_profiles`, `embed_inline_images`, indexed `user_overrides.domain_name`, composite audit log index, and asset metadata) without data loss, including safe case-variant deduplication.
 2. **Strict CSP & Security Hardening:** UI templates use `@alpinejs/csp` (`script-src 'self'` with `'unsafe-eval'` removed) and `x-ignore`-isolated Quill editors with pre-insertion HTML sanitization. Sessions periodically revalidate Authentik group membership and active status (`SESSION_ROLE_REVALIDATE_SECONDS`), and optional Authentik webhook events (`POST /api/webhooks/authentik`) clear caches immediately. Always run Uvicorn with a single worker (`--workers 1`, default) alongside SQLite/in-memory rate limiters.
@@ -355,8 +355,8 @@ server {
 7. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, installs the symlink-hardened updater, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
 8. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
 9. **Security Patch Release (`v3.3.1`):** No schema or configuration changes. The Docker image ships patched Python dependencies (Pillow 13, Authlib 1.9.11, cryptography 51, Starlette 1.10, anyio 4.16, certifi 2026.11.20) and current Debian security updates, and signature HTML sanitizing is now linear-time on hostile input.
-10. **Maintenance Release (`v3.3.2`):** No schema or configuration changes. The Docker image moves to the Python 3.13 (`python:3.13-slim`) base image and allows `cachetools` 8.x.
-11. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.3.2` (or `:latest`; also available as `ghcr.io/tylerhats/opensigweave`).
+10. **Maintenance Releases (`v3.3.2`, `v3.3.3`):** No schema or configuration changes. The Docker image moves to the Python 3.13 (`python:3.13-slim`) base image, allows `cachetools` 8.x, and no longer ships `pip` (and its vendored `urllib3`, `msgpack` and `pkg_resources`) in the runtime image.
+11. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.3.3` (or `:latest`; also available as `ghcr.io/tylerhats/opensigweave`).
 
 ---
 
