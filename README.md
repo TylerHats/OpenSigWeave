@@ -6,11 +6,11 @@
   <h3>Centralized, Self-Hosted Email Signature Gateway for Authentik &amp; Rspamd / Mailcow</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.3"><img src="https://img.shields.io/badge/Release-v3.3.3-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v3.3.3" /></a>
-    <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/badge/Docker%20Hub-tylerhats%2Fopensigweave-2563EB?style=flat-square&labelColor=11161F&logo=docker" alt="Docker Hub" /></a>
-    <img src="https://img.shields.io/badge/Arch-linux%2Famd64%20%7C%20linux%2Farm64-38BDF8?style=flat-square&labelColor=11161F" alt="Multi-Arch amd64 | arm64" />
+    <a href="https://github.com/TylerHats/OpenSigWeave/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/OpenSigWeave?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
+    <a href="https://github.com/TylerHats/OpenSigWeave/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/OpenSigWeave/ci.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
+    <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/docker/pulls/tylerhats/opensigweave?style=flat-square&labelColor=11161F&label=Docker%20pulls&color=2563EB&logo=docker" alt="Docker Hub pulls" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/OpenSigWeave?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
     <img src="https://img.shields.io/badge/Backend-Python%203.13%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.13 FastAPI" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0" /></a>
   </p>
 </div>
 
