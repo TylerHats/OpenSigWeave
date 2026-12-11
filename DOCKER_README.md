@@ -9,6 +9,7 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
 ## Available Tags
 
 * `tylerhats/opensigweave:latest` — Latest stable release (`v3.3.3`)
+* `tylerhats/opensigweave:v3.3` / `:v3` — Rolling tags that follow the latest v3.3.x / v3.x release
 * `tylerhats/opensigweave:v3.3.3` — Pinned v3.3.3 release
 * `tylerhats/opensigweave:v3.3.2` — Pinned v3.3.2 release
 * `tylerhats/opensigweave:v3.3.1` — Pinned v3.3.1 release
@@ -125,6 +126,11 @@ docker run -d \
 | `OPENSIGWEAVE_INLINE_CID` | No | `true` | Rspamd-side setting (read by `rspamd/opensigweave.lua` on the `rspamd-mailcow` container, not by this container): globally enable/disable inline CID logo embedding. `inline_cid_enabled` in `local.d/opensigweave.conf` overrides it. |
 
 ---
+
+## v3.3.1 – v3.3.3 Maintenance Releases
+
+* No schema or configuration changes. Patched Python dependencies, the Python 3.13 (`python:3.13-slim`) base image, and `pip` is no longer shipped in the runtime image (it is only used at build time).
+* Every tag is also published to GitHub Container Registry as `ghcr.io/tylerhats/opensigweave:<tag>`.
 
 ## Highlights in v3.3.0
 
