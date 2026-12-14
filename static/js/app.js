@@ -1125,7 +1125,7 @@
             async saveAdminOverride(forceSave = false) {
                 const rawEl = document.getElementById("admin-raw-html-editor");
                 const finalHtml = rawEl ? rawEl.value : "";
-                if (!forceSave && !this.editingUserDisabled && finalHtml.includes("{{")) {
+                if (!forceSave && !this.editingUserDisabled && (finalHtml.includes("{{") || finalHtml.includes("}}"))) {
                     const report = await runTemplateLint({
                         template_html: finalHtml,
                         domain_name: this.domain ? this.domain.domain_name : null,
@@ -2396,6 +2396,24 @@
                 authentik_token_source: "none",
                 authentik_webhook_source: "none",
                 authentik_webhook_configured: false,
+                reverse_proxy: {
+                    deploy_mode: bootstrap.deployMode || "bare_metal",
+                    app_base_url: "",
+                    app_base_url_valid: false,
+                    session_https_only: true,
+                    forwarded_allow_ips: "127.0.0.1",
+                    forwarded_allow_ips_source: "default",
+                    forwarded_allow_ips_configured: false,
+                    request_scheme: "http",
+                    request_host: "",
+                    client_ip: "",
+                    saw_x_forwarded_proto: false,
+                    saw_x_forwarded_for: false,
+                    proxy_headers_trusted: true,
+                    oidc_redirect_uri: "",
+                    oidc_post_logout_uri: "",
+                    warnings: [],
+                },
             },
             quotaForm: { maxFileMb: 1, maxUserCount: 0, maxUserTotalMb: 10, maxDomainTotalMb: 50, auditLogRetentionDays: 0 },
             savingText: false,
@@ -2422,6 +2440,49 @@
                 if (this.sysSettings.authentik_webhook_source === "env") return "Configured via .env (read-only)";
                 if (this.sysSettings.authentik_webhook_source === "ui") return "Configured via UI (encrypted)";
                 return "Not Configured";
+            },
+            get reverseProxy() {
+                return this.sysSettings.reverse_proxy || {};
+            },
+            get reverseProxyWarnings() {
+                return Array.isArray(this.reverseProxy.warnings) ? this.reverseProxy.warnings : [];
+            },
+            get reverseProxyHasWarnings() {
+                return this.reverseProxyWarnings.length > 0;
+            },
+            get reverseProxyBadgeText() {
+                return this.reverseProxyHasWarnings ? "Attention Needed" : "Healthy";
+            },
+            get reverseProxyForwardedIpsText() {
+                const rp = this.reverseProxy;
+                const val = rp.forwarded_allow_ips || "127.0.0.1";
+                if (rp.forwarded_allow_ips_source === "cli") return `${val} (CLI flag)`;
+                if (rp.forwarded_allow_ips_source === "env" || rp.forwarded_allow_ips_configured) return `${val} (env)`;
+                return `${val} (default)`;
+            },
+            get reverseProxySessionHttpsText() {
+                return this.reverseProxy.session_https_only ? "true (Secure cookies)" : "false (HTTP allowed)";
+            },
+            get reverseProxyDetectedOrigin() {
+                const rp = this.reverseProxy;
+                if (!rp.request_host) return rp.request_scheme || "unknown";
+                return `${rp.request_scheme || "http"}://${rp.request_host}`;
+            },
+            get reverseProxyTrustedText() {
+                const rp = this.reverseProxy;
+                if (rp.proxy_headers_trusted === false) return "No (ignored by Uvicorn)";
+                if (rp.saw_x_forwarded_proto || rp.saw_x_forwarded_for) return "Yes";
+                return "No proxy headers seen";
+            },
+            async copyOidcRedirectUri() {
+                const uri = this.reverseProxy.oidc_redirect_uri || "";
+                if (!uri) return;
+                try {
+                    await navigator.clipboard.writeText(uri);
+                    notify("Copied OIDC Redirect URI!");
+                } catch (_err) {
+                    notify(uri);
+                }
             },
             triggerLogoUpload() {
                 if (this.$refs.logoInput) this.$refs.logoInput.click();
@@ -2938,7 +2999,7 @@
 
     function updatesPanel() {
         return {
-            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.2.1"}`, capabilities: {}, execution: {} },
+            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.4.0"}`, capabilities: {}, execution: {} },
             selectedChannel: "stable",
             checking: false,
             applying: false,

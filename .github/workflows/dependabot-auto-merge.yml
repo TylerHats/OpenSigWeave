@@ -2,29 +2,29 @@
 # checks on `main` (see the repository ruleset) have passed.
 #
 #   - patch and minor updates, and grouped updates that contain no major bump
-#   - security updates (any version bump that fixes a known advisory)
 #
 # Major updates are never auto-merged; the workflow leaves a comment so they
-# can be reviewed by hand. Docker base-image bumps are also left for review.
+# can be reviewed by hand. Docker base-image and GitHub Actions workflow bumps
+# are also left for manual review (GITHUB_TOKEN cannot merge `.github/workflows` changes).
 #
-# This uses the `pull_request` trigger (not `pull_request_target`), so it never
-# runs with secrets for fork pull requests, and it only acts on PRs opened by
-# Dependabot from branches in this repository.
+# Uses `pull_request_target` with zero checkout of PR code so Dependabot PRs run
+# with a token capable of calling `gh pr merge --auto`, restricted strictly to
+# PRs opened by `dependabot[bot]` from branches inside this repository.
 name: Dependabot auto-merge
 
 on:
-  pull_request:
+  pull_request_target:
 
-permissions:
-  contents: read
+# No default token permissions; the job below asks only for what it needs.
+permissions: {}
 
 jobs:
   auto-merge:
     name: Enable auto-merge for safe updates
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write # enable auto-merge (squash) on the PR
+      pull-requests: write # comment on PRs that need a manual review
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.actor == 'dependabot[bot]' &&
@@ -40,15 +40,13 @@ jobs:
         id: decide
         env:
           DEPS: ${{ steps.metadata.outputs.updated-dependencies-json }}
-          GHSA: ${{ steps.metadata.outputs.ghsa-id }}
           ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
         run: |
           set -euo pipefail
           merge=false
           reason="This update includes a major (or unclassified) version bump."
-          if [ -n "${GHSA}" ]; then
-            merge=true
-            reason="Security update (${GHSA})."
+          if [ "${ECOSYSTEM}" = "github-actions" ]; then
+            reason="GitHub Actions workflow updates require manual merge (GITHUB_TOKEN cannot modify workflow files)."
           elif [ "${ECOSYSTEM}" = "docker" ]; then
             reason="Docker base-image updates are reviewed by hand, because the image build is not a required check."
           elif [ "$(echo "${DEPS}" | jq 'length > 0 and all(.[]; .updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")')" = "true" ]; then

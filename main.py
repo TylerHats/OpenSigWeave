@@ -6,18 +6,20 @@ import asyncio
 import csv
 import hmac
 import io
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import anyio
 from authlib.integrations.starlette_client import OAuth
@@ -97,6 +99,7 @@ from security import (
     is_safe_original_asset_filename,
     normalize_domain,
     normalize_email,
+    normalize_url_host,
     require_global_admin,
     require_portal_user,
     revalidate_session_user,
@@ -471,9 +474,18 @@ def _user_has_any_editable_signature(ctx: AccessContext, db: Session) -> bool:
     return False
 
 
+def _has_valid_app_base_url(app_base_url: str) -> bool:
+    """Return True when APP_BASE_URL has an explicit http(s) scheme and valid host."""
+    value = (app_base_url or "").strip()
+    if not value:
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme.lower() in {"http", "https"} and bool(normalize_url_host(value))
+
+
 def _build_asset_urls(request: Request, settings: Settings, filename: str, edit_version: int = 1) -> dict[str, str]:
     rel_url = f"/assets/{filename}?v={max(int(edit_version or 1), 1)}"
-    if settings.app_base_url:
+    if _has_valid_app_base_url(settings.app_base_url):
         public_url = f"{settings.app_base_url}{rel_url}"
     else:
         base = str(request.base_url).rstrip("/")
@@ -485,12 +497,144 @@ def _build_asset_urls(request: Request, settings: Settings, filename: str, edit_
 
 def _external_url(request: Request, settings: Settings, route_name: str) -> str:
     path = request.app.url_path_for(route_name)
-    if settings.app_base_url:
+    if _has_valid_app_base_url(settings.app_base_url):
         return f"{settings.app_base_url}{path}"
     url = str(request.url_for(route_name))
     if settings.session_https_only and url.startswith("http://"):
         url = "https://" + url[len("http://") :]
     return url
+
+
+def _resolve_forwarded_allow_ips(argv: Optional[list[str]] = None) -> tuple[str, str]:
+    """Return effective (forwarded_allow_ips, source) from CLI flags, env var, or default."""
+    args = sys.argv[1:] if argv is None else argv
+    cli_val: Optional[str] = None
+    i = 0
+    while i < len(args):
+        arg = str(args[i])
+        if arg.startswith("--forwarded-allow-ips="):
+            candidate = arg.split("=", 1)[1].strip().strip("\"'")
+            if candidate:
+                cli_val = candidate
+        elif arg == "--forwarded-allow-ips" and (i + 1) < len(args):
+            candidate = str(args[i + 1]).strip().strip("\"'")
+            if candidate:
+                cli_val = candidate
+            i += 1
+        i += 1
+    if cli_val is not None:
+        return cli_val, "cli"
+
+    env_val = os.environ.get("FORWARDED_ALLOW_IPS", "").strip()
+    if env_val:
+        return env_val, "env"
+    return "127.0.0.1", "default"
+
+
+def _build_reverse_proxy_diagnostics(request: Request, settings: Settings) -> dict[str, Any]:
+    """Inspect reverse-proxy headers, APP_BASE_URL, and cookie settings for admin OOBE diagnostics."""
+    forwarded_allow_ips, forwarded_allow_ips_source = _resolve_forwarded_allow_ips()
+    forwarded_allow_ips_configured = forwarded_allow_ips_source in {"cli", "env"}
+
+    request_scheme = (request.url.scheme or "http").lower()
+    request_host = normalize_url_host(str(request.url))
+    client_ip = request.client.host if request.client else ""
+
+    raw_xfp = (request.headers.get("x-forwarded-proto") or "").strip()
+    saw_x_forwarded_proto = bool(raw_xfp)
+    first_xfp = raw_xfp.split(",")[0].strip().lower() if raw_xfp else ""
+
+    raw_xff = (request.headers.get("x-forwarded-for") or "").strip()
+    saw_x_forwarded_for = bool(raw_xff)
+    parsed_xff_ips: set[str] = set()
+    first_xff_ip = ""
+    if raw_xff:
+        for part in raw_xff.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            try:
+                ip_str = str(ipaddress.ip_address(token))
+            except ValueError:
+                continue
+            if not first_xff_ip:
+                first_xff_ip = ip_str
+            parsed_xff_ips.add(ip_str)
+
+    app_base_url_valid = _has_valid_app_base_url(settings.app_base_url)
+    proxy_headers_trusted = True
+    warnings: list[str] = []
+
+    if first_xfp in {"http", "https"} and first_xfp != request_scheme:
+        proxy_headers_trusted = False
+        warnings.append(
+            f"Reverse proxy sent X-Forwarded-Proto={first_xfp}, but the app received scheme '{request_scheme}'. "
+            f"Uvicorn is ignoring proxy headers — verify FORWARDED_ALLOW_IPS (currently '{forwarded_allow_ips}')."
+        )
+
+    if parsed_xff_ips and client_ip not in parsed_xff_ips and not forwarded_allow_ips_configured:
+        proxy_headers_trusted = False
+        warnings.append(
+            f"Reverse proxy sent X-Forwarded-For={first_xff_ip}, but client IP resolved to '{client_ip or 'unknown'}' "
+            "because FORWARDED_ALLOW_IPS is not configured (defaulting to 127.0.0.1)."
+        )
+
+    if not settings.app_base_url:
+        warnings.append(
+            "APP_BASE_URL is not set. Set it to your external HTTPS URL (e.g. https://signature.yourdomain.com) "
+            "for reliable OIDC callbacks, hosted image URLs, and CSRF origin checks."
+        )
+    elif not app_base_url_valid:
+        warnings.append(
+            f"APP_BASE_URL ('{settings.app_base_url}') is invalid; include an explicit http:// or https:// scheme and hostname."
+        )
+    else:
+        parsed_base = urlparse(settings.app_base_url)
+        if parsed_base.path and parsed_base.path != "/":
+            warnings.append(
+                f"APP_BASE_URL includes a subpath ('{parsed_base.path}'). Serve OpenSigWeave at a domain or subdomain root."
+            )
+        if parsed_base.scheme.lower() == "http" and settings.session_https_only:
+            warnings.append(
+                "APP_BASE_URL starts with http:// while SESSION_HTTPS_ONLY=true; browsers over HTTP will drop session cookies."
+            )
+        base_host = normalize_url_host(settings.app_base_url)
+        if base_host and request_host and base_host != request_host:
+            warnings.append(
+                f"APP_BASE_URL host ('{base_host}') does not match the current request host ('{request_host}'); "
+                "browser mutations may fail CSRF Origin validation."
+            )
+
+    if settings.deploy_mode == "docker" and not forwarded_allow_ips_configured and proxy_headers_trusted:
+        warnings.append(
+            "Docker deployment detected without FORWARDED_ALLOW_IPS set (defaults to 127.0.0.1). "
+            'Behind a host or Docker bridge reverse proxy, set FORWARDED_ALLOW_IPS="127.0.0.1,172.16.0.0/12".'
+        )
+
+    app_uses_https = app_base_url_valid and urlparse(settings.app_base_url).scheme.lower() == "https"
+    if not settings.session_https_only and (request_scheme == "https" or app_uses_https):
+        warnings.append(
+            "SESSION_HTTPS_ONLY is disabled while HTTPS is in use; enable SESSION_HTTPS_ONLY=true in production so session cookies carry the Secure flag."
+        )
+
+    return {
+        "deploy_mode": settings.deploy_mode,
+        "app_base_url": settings.app_base_url,
+        "app_base_url_valid": app_base_url_valid,
+        "session_https_only": bool(settings.session_https_only),
+        "forwarded_allow_ips": forwarded_allow_ips,
+        "forwarded_allow_ips_source": forwarded_allow_ips_source,
+        "forwarded_allow_ips_configured": forwarded_allow_ips_configured,
+        "request_scheme": request_scheme,
+        "request_host": request_host,
+        "client_ip": client_ip,
+        "saw_x_forwarded_proto": saw_x_forwarded_proto,
+        "saw_x_forwarded_for": saw_x_forwarded_for,
+        "proxy_headers_trusted": proxy_headers_trusted,
+        "oidc_redirect_uri": _external_url(request, settings, "auth"),
+        "oidc_post_logout_uri": _external_url(request, settings, "read_root"),
+        "warnings": warnings,
+    }
 
 
 def _asset_assigned_domain_map(db: Session, asset_ids: list[int]) -> dict[int, list[int]]:
@@ -696,6 +840,28 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         application.state.rate_limiter = SlidingWindowRateLimiter()
         scheduler_task = asyncio.create_task(run_backup_scheduler_loop(settings, db_engine))
         logger.info("OpenSigWeave started (version=%s, data_dir=%s, mode=%s)", APP_VERSION, settings.data_dir, settings.deploy_mode)
+        if settings.app_base_url:
+            if not _has_valid_app_base_url(settings.app_base_url):
+                logger.warning(
+                    "APP_BASE_URL=%r is not a valid http(s) URL; falling back to request host headers for URL generation.",
+                    settings.app_base_url,
+                )
+            else:
+                parsed_base = urlparse(settings.app_base_url)
+                if parsed_base.path and parsed_base.path != "/":
+                    logger.warning(
+                        "APP_BASE_URL=%r includes a subpath (%s); OpenSigWeave expects to be served at a domain/subdomain root.",
+                        settings.app_base_url,
+                        parsed_base.path,
+                    )
+                if parsed_base.scheme.lower() == "http" and settings.session_https_only:
+                    logger.warning(
+                        "APP_BASE_URL uses http:// while SESSION_HTTPS_ONLY=true; browsers over HTTP will drop session cookies unless HTTPS is terminated at a reverse proxy."
+                    )
+        if settings.deploy_mode == "docker" and _resolve_forwarded_allow_ips()[1] == "default":
+            logger.warning(
+                "Docker mode detected without FORWARDED_ALLOW_IPS set (defaulting to 127.0.0.1). Set FORWARDED_ALLOW_IPS (e.g. 127.0.0.1,172.16.0.0/12) when behind a reverse proxy."
+            )
         try:
             yield
         finally:
@@ -1025,32 +1191,45 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "version": APP_VERSION,
         }
 
+    def _oidc_setup_error_response(request: Request):
+        missing = [
+            name
+            for name, val in (
+                ("AUTHENTIK_URL", settings.authentik_url),
+                ("AUTHENTIK_SLUG", settings.authentik_slug),
+                ("CLIENT_ID", settings.client_id),
+                ("CLIENT_SECRET", settings.client_secret),
+            )
+            if not val
+        ]
+        missing_str = ", ".join(missing) if missing else "AUTHENTIK_URL, AUTHENTIK_SLUG, CLIENT_ID, CLIENT_SECRET"
+        redirect_uri = _external_url(request, settings, "auth")
+        return templates.TemplateResponse(
+            request,
+            "error.html",
+            {
+                "title": "SSO Setup Required",
+                "message": f"OpenID Connect SSO is not configured yet. Missing environment variable(s): {missing_str}.",
+                "hint": f"Configure Authentik OIDC credentials in your environment/.env and set the Authentik Redirect URI to {redirect_uri} (matching APP_BASE_URL).",
+                "csrf_token": ensure_csrf_token(request),
+                "authenticated": False,
+                "show_retry": False,
+            },
+            status_code=503,
+        )
+
     # --- OIDC Auth Routes ---
     @application.get("/login")
     async def login(request: Request):
         if not settings.oidc_configured:
-            return templates.TemplateResponse(
-                request,
-                "error.html",
-                {
-                    "message": "SSO is not configured. Check AUTHENTIK_URL, AUTHENTIK_SLUG, CLIENT_ID, and CLIENT_SECRET.",
-                    "csrf_token": ensure_csrf_token(request),
-                    "authenticated": False,
-                },
-                status_code=503,
-            )
+            return _oidc_setup_error_response(request)
         redirect_uri = _external_url(request, settings, "auth")
         return await oauth.authentik.authorize_redirect(request, redirect_uri)
 
     @application.get("/auth")
     async def auth(request: Request):
         if not settings.oidc_configured:
-            return templates.TemplateResponse(
-                request,
-                "error.html",
-                {"message": "SSO is not configured.", "csrf_token": "", "authenticated": False},
-                status_code=503,
-            )
+            return _oidc_setup_error_response(request)
         try:
             token = await oauth.authentik.authorize_access_token(request)
             userinfo = token.get("userinfo")
@@ -1059,11 +1238,20 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         except Exception as exc:
             logger.warning("OIDC login failed: %s", exc.__class__.__name__)
             request.session.pop("user", None)
+            hint = ""
+            if settings.session_https_only and request.url.scheme == "http":
+                hint = (
+                    "The request reached OpenSigWeave over HTTP while SESSION_HTTPS_ONLY=true. "
+                    "Verify HTTPS termination at your reverse proxy, X-Forwarded-Proto, FORWARDED_ALLOW_IPS, "
+                    "and APP_BASE_URL (or set SESSION_HTTPS_ONLY=false for local HTTP testing)."
+                )
             return templates.TemplateResponse(
                 request,
                 "error.html",
                 {
+                    "title": "Sign-In Failed",
                     "message": "Single Sign-On authentication failed. Please try signing in again.",
+                    "hint": hint,
                     "csrf_token": ensure_csrf_token(request),
                     "authenticated": False,
                 },
@@ -1593,6 +1781,20 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
         if len(req.footer_html.encode("utf-8")) > settings.max_html_bytes:
             raise HTTPException(status_code=413, detail="Footer HTML exceeds maximum size limit.")
 
+        target_domain = ""
+        if (req.domain_name or "").strip():
+            try:
+                target_domain = normalize_domain(req.domain_name or "")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
+        if not ctx.is_global_admin and target_domain:
+            allowed_domains = set(ctx.admin_domain_names) | {
+                em.split("@")[-1] for em in ctx.manageable_signature_emails if "@" in em
+            }
+            if target_domain not in allowed_domains:
+                raise HTTPException(status_code=403, detail="Domain not accessible for this user.")
+
         allowed_custom_keys: list[str] = []
         if ctx.is_any_admin and req.custom_attributes is not None:
             try:
@@ -1601,13 +1803,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
         else:
-            target_domain = ""
-            if req.domain_name:
-                try:
-                    target_domain = normalize_domain(req.domain_name)
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc))
-            elif "@" in ctx.email:
+            if not target_domain and "@" in ctx.email:
                 target_domain = ctx.email.split("@")[-1]
 
             if target_domain:
@@ -3777,6 +3973,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
 
     @application.get("/api/admin/settings")
     def get_global_admin_settings(
+        request: Request,
         _ctx: AccessContext = Depends(require_global_admin_ctx),
         db: Session = Depends(get_db),
     ):
@@ -3803,6 +4000,7 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             "authentik_token_source": token_source,
             "authentik_webhook_configured": bool(settings.authentik_webhook_secret or application.state.runtime_webhook_secret),
             "authentik_webhook_source": wh_source,
+            "reverse_proxy": _build_reverse_proxy_diagnostics(request, settings),
         }
 
     @application.put("/api/admin/settings/authentik-token")
@@ -4457,12 +4655,12 @@ def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
 
         emails = _extract_emails_from_webhook_payload(payload)
-        model_name = str(
-            payload.get("model_name")
-            or (payload.get("context", {}) or {}).get("model", {}).get("model_name", "")
-            if isinstance(payload.get("context"), dict)
-            else payload.get("model_name", "")
-        ).strip().lower()
+        ctx_raw = payload.get("context")
+        ctx_model = ctx_raw.get("model") if isinstance(ctx_raw, dict) else None
+        raw_model_name = payload.get("model_name") or (
+            ctx_model.get("model_name", "") if isinstance(ctx_model, dict) else ""
+        )
+        model_name = str(raw_model_name or "").strip().lower()
         clear_all = bool(payload.get("clear_all")) or ("group" in model_name) or (not emails)
 
         ak_client: AuthentikClient = application.state.authentik_client

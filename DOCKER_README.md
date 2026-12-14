@@ -8,8 +8,9 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
 
 ## Available Tags
 
-* `tylerhats/opensigweave:latest` — Latest stable release (`v3.3.3`)
-* `tylerhats/opensigweave:v3.3` / `:v3` — Rolling tags that follow the latest v3.3.x / v3.x release
+* `tylerhats/opensigweave:latest` — Latest stable release (`v3.4.0`)
+* `tylerhats/opensigweave:v3.4` / `:v3` — Rolling tags that follow the latest v3.4.x / v3.x release
+* `tylerhats/opensigweave:v3.4.0` — Pinned v3.4.0 release
 * `tylerhats/opensigweave:v3.3.3` — Pinned v3.3.3 release
 * `tylerhats/opensigweave:v3.3.2` — Pinned v3.3.2 release
 * `tylerhats/opensigweave:v3.3.1` — Pinned v3.3.1 release
@@ -121,11 +122,16 @@ docker run -d \
 | `SESSION_ROLE_REVALIDATE_SECONDS` / `SESSION_ROLE_GRACE_SECONDS` | No | `60` / `300` | Live Authentik role/active revalidation interval and fail-closed admin grace window. |
 | `ADMIN_GROUP` / `USER_GROUP` | No | `signature-admins` / `signature-users` | Authentik groups governing portal access. |
 | `FORWARDED_ALLOW_IPS` | Reverse Proxy | `127.0.0.1` | Trusted proxy IPs/CIDRs for Uvicorn `--proxy-headers` (e.g., `127.0.0.1,172.16.0.0/12` on Docker bridges; run `--workers 1`). |
-| `DATABASE_URL` | No | `sqlite:///data/opensigweave.db` | SQLAlchemy URL. Only file-backed SQLite is supported (migrations and backup/restore depend on it); the default under `/data` is what you want in Docker. |
+| `DATABASE_URL` | No | `sqlite:////data/opensigweave.db` | SQLAlchemy URL. Only file-backed SQLite is supported (migrations and backup/restore depend on it); the default under `/data` is what you want in Docker. |
 | `LOG_LEVEL` | No | `INFO` | App log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
 | `OPENSIGWEAVE_INLINE_CID` | No | `true` | Rspamd-side setting (read by `rspamd/opensigweave.lua` on the `rspamd-mailcow` container, not by this container): globally enable/disable inline CID logo embedding. `inline_cid_enabled` in `local.d/opensigweave.conf` overrides it. |
 
 ---
+
+## Highlights in v3.4.0
+
+* **Reverse-Proxy & OOBE Diagnostics:** Added a read-only **Reverse Proxy & Deployment Diagnostics** card under **Admin → Branding & Settings** (`APP_BASE_URL`, `FORWARDED_ALLOW_IPS` source/value, `SESSION_HTTPS_ONLY`, proxy-header trust checks, copyable OIDC Redirect URI, and actionable warnings), clearer unconfigured-OIDC / HTTP-over-HTTPS error pages, and startup configuration warnings.
+* **Security & Template Linter Hardening:** Enforced domain authorization on `POST /api/lint-template`, normalized `APP_BASE_URL` host/port matching for Origin/CSRF and inline CID rewriting, fixed duplicate `:key` values in template linter `x-for` lists, guarded `POST /api/webhooks/authentik` against null/non-dict `context.model`, and optimized `rspamd/opensigweave.lua` incremental lowercase slicing.
 
 ## v3.3.1 – v3.3.3 Maintenance Releases
 
@@ -147,4 +153,4 @@ OpenSigWeave includes a companion Rspamd Lua plugin (`rspamd/opensigweave.lua`) 
 For full setup guides (Nginx reverse proxy, Authentik configuration, Mailcow Rspamd Lua setup, conditional template syntax, and upgrading from v2.x/v3.x), visit the GitHub repository:
 
 * [GitHub Repository & Full Documentation](https://github.com/TylerHats/OpenSigWeave)
-* [Release v3.3.3 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.3.3)
+* [Release v3.4.0 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.4.0)

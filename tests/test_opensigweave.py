@@ -3594,3 +3594,254 @@ def test_streaming_encrypted_backup_export_and_file_restore(tmp_path: Path) -> N
         )
         assert rest.status_code == 200
         assert len(client.get("/domains/").json()) == 1
+
+
+def test_authentik_webhook_handles_null_or_non_dict_context_model(tmp_path: Path) -> None:
+    settings = build_test_settings(tmp_path, authentik_webhook_secret="wh-secret-null-model")
+    app = create_app(custom_settings=settings)
+    with TestClient(app) as client:
+        for bad_payload in (
+            {"email": "user@example.com", "context": {"model": None}},
+            {"email": "user@example.com", "context": {"model": "not-a-dict"}},
+            {"email": "user@example.com", "context": None, "model_name": None},
+        ):
+            res = client.post(
+                "/api/webhooks/authentik",
+                headers={"X-Webhook-Secret": "wh-secret-null-model"},
+                json=bad_payload,
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["status"] == "ok"
+            assert body["invalidated_emails"] == ["user@example.com"]
+            assert body["cleared_all"] is False
+
+
+def test_lint_template_authorizes_domain_attribute_access(tmp_path: Path) -> None:
+    settings = build_test_settings(tmp_path)
+    app = create_app(custom_settings=settings)
+    with TestClient(app) as client:
+        admin_csrf = set_auth_session(client, email="global@alpha.example", is_admin=True, is_user=True)
+
+        d_alpha = client.post("/domains/", headers={"X-CSRF-Token": admin_csrf}, json={"domain_name": "alpha.example"}).json()
+        d_beta = client.post("/domains/", headers={"X-CSRF-Token": admin_csrf}, json={"domain_name": "beta.example"}).json()
+        client.post("/domains/", headers={"X-CSRF-Token": admin_csrf}, json={"domain_name": "delegated.example"})
+
+        for dom_id, key in ((d_alpha["id"], "dept_alpha"), (d_beta["id"], "secret_beta")):
+            upd = client.put(
+                f"/domains/{dom_id}",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={
+                    "is_active": True,
+                    "allow_overrides": True,
+                    "inject_on_replies": True,
+                    "trim_whitespace": True,
+                    "strip_device_signatures": False,
+                    "template_html": "<p>{{ first_name }}</p>",
+                    "footer_enabled": False,
+                    "footer_html": "",
+                    "custom_attributes": [{"key": key, "authentik_attr": key, "label": key}],
+                },
+            )
+            assert upd.status_code == 200
+
+        # Grant delegated signature on delegated.example to user@alpha.example, and scoped domain admin on alpha.example
+        assert (
+            client.post(
+                "/api/admin/access-control",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={"email": "user@alpha.example", "domain_ids": [], "signature_emails": ["alias@delegated.example"]},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/admin/access-control",
+                headers={"X-CSRF-Token": admin_csrf},
+                json={"email": "scoped@alpha.example", "domain_ids": [d_alpha["id"]], "signature_emails": []},
+            ).status_code
+            == 201
+        )
+
+        # Non-admin portal user: allowed on own + delegated domain, blocked on unauthorized/unregistered domains
+        user_csrf = set_auth_session(client, email="user@alpha.example", is_admin=False, is_user=True)
+        own_ok = client.post(
+            "/api/lint-template",
+            headers={"X-CSRF-Token": user_csrf},
+            json={"template_html": "{{ dept_alpha }}", "domain_name": "alpha.example"},
+        )
+        assert own_ok.status_code == 200
+        assert own_ok.json()["warnings"] == []
+
+        del_ok = client.post(
+            "/api/lint-template",
+            headers={"X-CSRF-Token": user_csrf},
+            json={"template_html": "{{ first_name }}", "domain_name": "delegated.example"},
+        )
+        assert del_ok.status_code == 200
+
+        for forbidden_domain in ("beta.example", "unregistered-probe.example"):
+            blocked = client.post(
+                "/api/lint-template",
+                headers={"X-CSRF-Token": user_csrf},
+                json={"template_html": "{{ secret_beta }}", "domain_name": forbidden_domain},
+            )
+            assert blocked.status_code == 403
+
+        # Scoped domain admin: allowed on alpha.example, blocked on beta.example (with or without custom_attributes)
+        scoped_csrf = set_auth_session(client, email="scoped@alpha.example", is_admin=False, is_user=True)
+        assert (
+            client.post(
+                "/api/lint-template",
+                headers={"X-CSRF-Token": scoped_csrf},
+                json={"template_html": "{{ dept_alpha }}", "domain_name": "alpha.example"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/lint-template",
+                headers={"X-CSRF-Token": scoped_csrf},
+                json={"template_html": "{{ secret_beta }}", "domain_name": "beta.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/lint-template",
+                headers={"X-CSRF-Token": scoped_csrf},
+                json={"template_html": "{{ secret_beta }}", "domain_name": "beta.example", "custom_attributes": []},
+            ).status_code
+            == 403
+        )
+
+        # Global admin can lint any domain
+        admin_csrf = set_auth_session(client, email="global@alpha.example", is_admin=True, is_user=True)
+        g_ok = client.post(
+            "/api/lint-template",
+            headers={"X-CSRF-Token": admin_csrf},
+            json={"template_html": "{{ secret_beta }}", "domain_name": "beta.example"},
+        )
+        assert g_ok.status_code == 200
+        assert g_ok.json()["warnings"] == []
+
+
+def test_reverse_proxy_origin_cid_oobe_and_admin_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from main import _resolve_forwarded_allow_ips
+    from templating import extract_and_rewrite_cid_images, lint_template_html
+
+    # 1. Duplicate lint messages exist in engine output, while template HTML no longer keys by err.message/warn.message
+    dup_rep = lint_template_html("<p>{{#if phone}}a {{#if phone}}b</p>")
+    assert len(dup_rep["errors"]) == 2
+    assert dup_rep["errors"][0]["message"] == dup_rep["errors"][1]["message"]
+    tpl_src = Path("templates/index.html").read_text(encoding="utf-8")
+    assert ':key="err.message"' not in tpl_src
+    assert ':key="warn.message"' not in tpl_src
+
+    # 2. Case-variant and default-port APP_BASE_URL normalization in Origin/CSRF & CID rewriting
+    assets_dir = tmp_path / "cid_assets"
+    assets_dir.mkdir()
+    fname = "0123456789abcdef0123456789abcdef.png"
+    (assets_dir / fname).write_bytes(make_test_png(16, 16))
+    rewritten, cids = extract_and_rewrite_cid_images(
+        f'<img src="https://sig.example.com/assets/{fname}">',
+        assets_dir,
+        app_base_url="https://Sig.Example.COM:443",
+    )
+    assert len(cids) == 1
+    assert f"cid:{cids[0]['cid']}" in rewritten
+
+    settings_norm = build_test_settings(tmp_path / "norm", app_base_url="https://Sig.Example.COM:443")
+    with TestClient(create_app(custom_settings=settings_norm)) as client_norm:
+        csrf = set_auth_session(client_norm, email="admin@example.com", is_admin=True, is_user=True)
+        assert (
+            client_norm.post(
+                "/api/lint-template",
+                headers={"X-CSRF-Token": csrf, "Origin": "https://sig.example.com"},
+                json={"template_html": "<p>ok</p>"},
+            ).status_code
+            == 200
+        )
+        for bad_origin in ("https://evil.example", "null"):
+            assert (
+                client_norm.post(
+                    "/api/lint-template",
+                    headers={"X-CSRF-Token": csrf, "Origin": bad_origin},
+                    json={"template_html": "<p>ok</p>"},
+                ).status_code
+                == 403
+            )
+
+    # Schemeless APP_BASE_URL falls back cleanly to request host instead of breaking CSRF/URLs
+    settings_bad_url = build_test_settings(tmp_path / "bad_url", app_base_url="sig.example.com")
+    with TestClient(create_app(custom_settings=settings_bad_url)) as client_bad:
+        csrf = set_auth_session(client_bad, email="admin@example.com", is_admin=True, is_user=True)
+        assert (
+            client_bad.post(
+                "/api/lint-template",
+                headers={"X-CSRF-Token": csrf, "Origin": "http://testserver"},
+                json={"template_html": "<p>ok</p>"},
+            ).status_code
+            == 200
+        )
+
+    # 3. OOBE /login when OIDC is unconfigured gives clear setup page without retry loop
+    settings_oobe = build_test_settings(tmp_path / "oobe", authentik_url="", client_id="", client_secret="")
+    with TestClient(create_app(custom_settings=settings_oobe)) as client_oobe:
+        res_login = client_oobe.get("/login")
+        assert res_login.status_code == 503
+        assert "SSO Setup Required" in res_login.text
+        assert "AUTHENTIK_URL" in res_login.text
+        assert "Sign in again" not in res_login.text
+
+    # 4. Admin reverse-proxy diagnostics surface untrusted X-Forwarded-Proto, host mismatch, and http+https_only
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    settings_diag = build_test_settings(
+        tmp_path / "diag",
+        deploy_mode="docker",
+        app_base_url="http://mismatch.example",
+        session_https_only=True,
+    )
+    with TestClient(create_app(custom_settings=settings_diag)) as client_diag:
+        # TestClient sends http://testserver; session_https_only=True only sets Secure on cookies,
+        # TestClient still forwards cookies over http when explicitly set or via helper:
+        set_auth_session(client_diag, email="admin@example.com", is_admin=True, is_user=True)
+        res_settings = client_diag.get(
+            "/api/admin/settings",
+            headers={"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.9"},
+        )
+        assert res_settings.status_code == 200
+        rp = res_settings.json()["reverse_proxy"]
+        assert rp["proxy_headers_trusted"] is False
+        assert rp["oidc_redirect_uri"] == "http://mismatch.example/auth"
+        joined = " | ".join(rp["warnings"])
+        assert "X-Forwarded-Proto=https" in joined
+        assert "SESSION_HTTPS_ONLY=true" in joined
+        assert "does not match the current request host" in joined
+
+    # 5. _resolve_forwarded_allow_ips CLI/env/default precedence and multi-hop XFF tolerance
+    assert _resolve_forwarded_allow_ips(["--proxy-headers", '--forwarded-allow-ips="10.10.10.217,127.0.0.1"']) == (
+        "10.10.10.217,127.0.0.1",
+        "cli",
+    )
+    assert _resolve_forwarded_allow_ips(["--forwarded-allow-ips", "10.0.0.1"]) == ("10.0.0.1", "cli")
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "172.16.0.0/12")
+    assert _resolve_forwarded_allow_ips([]) == ("172.16.0.0/12", "env")
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    assert _resolve_forwarded_allow_ips([]) == ("127.0.0.1", "default")
+
+    monkeypatch.setattr("main.sys.argv", ["uvicorn", "main:app", "--proxy-headers", "--forwarded-allow-ips=10.10.10.217,127.0.0.1"])
+    settings_cli = build_test_settings(tmp_path / "cli_diag", app_base_url="http://testserver", session_https_only=False)
+    with TestClient(create_app(custom_settings=settings_cli), client=("10.10.10.5", 50000)) as client_cli:
+        set_auth_session(client_cli, email="admin@example.com", is_admin=True, is_user=True)
+        res_cli = client_cli.get(
+            "/api/admin/settings",
+            headers={"X-Forwarded-For": "203.0.113.9, 10.10.10.5"},
+        )
+        assert res_cli.status_code == 200
+        rp_cli = res_cli.json()["reverse_proxy"]
+        assert rp_cli["forwarded_allow_ips"] == "10.10.10.217,127.0.0.1"
+        assert rp_cli["forwarded_allow_ips_source"] == "cli"
+        assert rp_cli["forwarded_allow_ips_configured"] is True
+        assert rp_cli["proxy_headers_trusted"] is True
+        assert rp_cli["warnings"] == []

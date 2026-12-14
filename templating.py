@@ -21,6 +21,7 @@ from security import (
     is_effectively_empty_html,
     is_safe_asset_filename,
     normalize_template_tokens,
+    normalize_url_host,
     sanitize_signature_html,
 )
 
@@ -532,7 +533,7 @@ def extract_and_rewrite_cid_images(
         return html_str, []
 
     assets_root = assets_dir.resolve()
-    expected_netloc = urlparse(app_base_url).netloc.lower() if app_base_url else ""
+    expected_host = normalize_url_host(app_base_url) if app_base_url else ""
     cid_by_filename: dict[str, dict[str, str]] = {}
     ordered_images: list[dict[str, str]] = []
     skipped_seen: set[str] = set()
@@ -554,7 +555,7 @@ def extract_and_rewrite_cid_images(
         parsed = urlparse(candidate)
         if parsed.scheme.lower() not in {"http", "https"}:
             return None
-        if not expected_netloc or parsed.netloc.lower() != expected_netloc:
+        if not expected_host or normalize_url_host(candidate) != expected_host:
             return None
         m = _ASSET_PATH_RE.match(parsed.path or "")
         return m.group(1).lower() if m else None

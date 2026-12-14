@@ -490,22 +490,48 @@ def ensure_csrf_token(request: Request) -> str:
     return token
 
 
+def normalize_url_host(raw_url: str) -> str:
+    """Return lowercased host[:port] from a URL, omitting standard HTTP(S) ports."""
+    value = (raw_url or "").strip()
+    if not value:
+        return ""
+    parsed = urlparse(value)
+    if parsed.scheme and parsed.scheme.lower() not in {"http", "https"}:
+        return ""
+    try:
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not hostname:
+        return ""
+    host = hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = parsed.scheme.lower()
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        return f"{host}:{port}"
+    return host
+
+
 def verify_origin_and_csrf_value(request: Request, submitted_token: Optional[str]) -> None:
     """Verify request Origin/Referer matches host and CSRF token matches session."""
     settings = request.app.state.settings
-    expected_host = urlparse(settings.app_base_url).netloc if settings.app_base_url else request.url.netloc
+    expected_host = normalize_url_host(settings.app_base_url) or normalize_url_host(str(request.url))
 
     origin = request.headers.get("origin")
     if origin:
-        origin_host = urlparse(origin).netloc
-        if origin_host != expected_host:
+        origin_host = normalize_url_host(origin)
+        if not origin_host or origin_host != expected_host:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Origin header")
     else:
         referer = request.headers.get("referer")
         if referer:
-            referer_host = urlparse(referer).netloc
-            if referer_host and referer_host != expected_host:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Referer header")
+            parsed_ref = urlparse(referer.strip())
+            if parsed_ref.netloc or parsed_ref.scheme:
+                referer_host = normalize_url_host(referer)
+                if not referer_host or referer_host != expected_host:
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid Referer header")
 
     session_token = request.session.get("csrf_token")
     if not session_token or not submitted_token or not hmac.compare_digest(submitted_token, session_token):

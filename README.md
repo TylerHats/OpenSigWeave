@@ -75,7 +75,7 @@ New outbound messages are supported across **all** mail clients, with automatic 
 
 ### Option 1: Docker Hub (`docker run`)
 
-Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest`, `v3.3.3`, and the rolling `v3.3` / `v3` tags), and mirrored to GitHub Container Registry at `ghcr.io/tylerhats/opensigweave`.
+Prebuilt multi-architecture images are published on Docker Hub at [**`tylerhats/opensigweave`**](https://hub.docker.com/r/tylerhats/opensigweave) (`latest`, `v3.4.0`, and the rolling `v3.4` / `v3` tags), and mirrored to GitHub Container Registry at `ghcr.io/tylerhats/opensigweave`.
 
 > **Release automation:** publishing a GitHub Release builds the multi-arch (`linux/amd64` + `linux/arm64`) image with GitHub Actions and pushes it to Docker Hub (`tylerhats/opensigweave`) and GitHub Container Registry (`ghcr.io/tylerhats/opensigweave`) with the same tags: `:vX.Y.Z`, `:vX.Y`, `:vX` and `:latest` (stable releases only; pre-releases only get their exact tag).
 
@@ -340,11 +340,11 @@ server {
   ```
 * **Domain-Wide Footers:** Configure a mandatory disclaimer in each domain's second editor. Footers append below any master or user signature (or render standalone if no main signature exists) and automatically stay off when a user override has the kill switch enabled.
 * **Hosted & Optional Inline CID Images:** Upload logos under **Admin → Image Assets** and insert via **Insert Image** so outgoing messages use reliable HTTPS URLs by default, or toggle **Embed Inline CID Logos** per domain to rewrite hosted asset images into `cid:` MIME attachments (`multipart/related`) for strict corporate mail clients. Images exceeding 512 KB individually (or 1 MB combined) stay as hosted URLs and are surfaced in **Admin → Dry-Run** diagnostics.
-* **Pre-Save Template Linter:** Click **Check Syntax** (or save templates) to automatically flag unclosed/mismatched `{{#if}}`/`{{#unless}}` blocks, stray `{{else}}` tags, and unrecognized `{{ variable }}` attribute names before publishing.
+* **Pre-Save Template Linter:** Click **Check Template** (or save templates) to automatically flag unclosed/mismatched `{{#if}}`/`{{#unless}}` blocks, stray `{{else}}` tags, and unrecognized `{{ variable }}` attribute names before publishing.
 
 ---
 
-## 🔄 Upgrading to v3.3.3
+## 🔄 Upgrading to v3.4.0
 
 1. **Automated Schema Migration:** `migrations.py` automatically upgrades existing SQLite databases to schema **v7** (`delegated_access`, `asset_domains`, `app_settings`, `local_profiles`, `embed_inline_images`, indexed `user_overrides.domain_name`, composite audit log index, and asset metadata) without data loss, including safe case-variant deduplication.
 2. **Strict CSP & Security Hardening:** UI templates use `@alpinejs/csp` (`script-src 'self'` with `'unsafe-eval'` removed) and `x-ignore`-isolated Quill editors with pre-insertion HTML sanitization. Sessions periodically revalidate Authentik group membership and active status (`SESSION_ROLE_REVALIDATE_SECONDS`), and optional Authentik webhook events (`POST /api/webhooks/authentik`) clear caches immediately. Always run Uvicorn with a single worker (`--workers 1`, default) alongside SQLite/in-memory rate limiters.
@@ -354,9 +354,9 @@ server {
 6. **Local Fallback Profiles (Non-Authentik Delegated Mailboxes):** Delegated/role addresses verified as absent from Authentik automatically show a `Local` badge and **Edit Local Profile** modal even when `allow_overrides` is disabled on the domain. If an address is later created in Authentik, Authentik takes priority and the dormant local profile automatically deactivates. Delegated accounts that exist in Authentik hide the profile edit button to avoid confusion.
 7. **Bare-Metal Systemd Updater & Branding Permissions:** Run `sudo bash scripts/install-updater.sh` (or trigger an update from **Admin → Updates**) so `/etc/systemd/system/opensigweave.service.d/10-branding-rw.conf` ensures `ReadWritePaths` includes `branding/`, installs the symlink-hardened updater, adds system tools to `PATH`, and auto-syncs `rspamd/opensigweave.lua` with `messagebus:syslog` ownership.
 8. **Plus-Address Subaddress Handling (Optional):** Global Admins can enable `user+tag@domain` sender resolution under **Admin → Branding & Settings → Security & Upload Quotas** to resolve Authentik attributes (and optionally overrides/kill switches) from the base mailbox address.
-9. **Security Patch Release (`v3.3.1`):** No schema or configuration changes. The Docker image ships patched Python dependencies (Pillow 13, Authlib 1.9.11, cryptography 51, Starlette 1.10, anyio 4.16, certifi 2026.11.20) and current Debian security updates, and signature HTML sanitizing is now linear-time on hostile input.
-10. **Maintenance Releases (`v3.3.2`, `v3.3.3`):** No schema or configuration changes. The Docker image moves to the Python 3.13 (`python:3.13-slim`) base image, allows `cachetools` 8.x, and no longer ships `pip` (and its vendored `urllib3`, `msgpack` and `pkg_resources`) in the runtime image.
-11. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.3.3` (or `:latest`; also available as `ghcr.io/tylerhats/opensigweave`).
+9. **Security & Maintenance Releases (`v3.3.1` – `v3.3.3`):** No schema or configuration changes. The Docker image moves to Python 3.13 (`python:3.13-slim`) with patched dependencies, strips `pip` from the runtime image, and sanitizes signature HTML in linear time.
+10. **What's New in `v3.4.0`:** Adds Global Admin **Reverse Proxy & Deployment Diagnostics** in **Branding & Settings**, clearer OOBE SSO/reverse-proxy guidance and startup checks, case/port-normalized `APP_BASE_URL` host matching for Origin/CSRF and inline CID rewriting, hardened domain authorization on `POST /api/lint-template` and unique template linter `x-for` keys, null/non-dict `context.model` handling on `POST /api/webhooks/authentik`, and linear-time incremental lowercase slicing in `rspamd/opensigweave.lua` (**remember to sync `rspamd/opensigweave.lua` to Mailcow and restart `rspamd-mailcow`**).
+11. **Docker Users:** Ensure your `./branding:/app/branding` volume mount is read-write (not `:ro`) so **Branding & Settings** edits and backup restores work cleanly, then pull `tylerhats/opensigweave:v3.4.0` (or `:latest`; also available as `ghcr.io/tylerhats/opensigweave`).
 
 ---
 

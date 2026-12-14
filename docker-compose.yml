@@ -10,6 +10,8 @@ services:
     environment:
       DATA_DIR: /data
       BRANDING_DIR: /app/branding
+      # Uncomment when running behind a reverse proxy on the host or a Docker bridge network:
+      # FORWARDED_ALLOW_IPS: "127.0.0.1,172.16.0.0/12"
     ports:
       - "127.0.0.1:8085:8085"
     volumes:

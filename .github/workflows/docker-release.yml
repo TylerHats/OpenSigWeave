@@ -111,8 +111,8 @@ jobs:
             latest=false
           tags: |
             type=semver,pattern=v{{version}},value=${{ steps.tag.outputs.tag }}
-            type=semver,pattern=v{{major}}.{{minor}},value=${{ steps.tag.outputs.tag }}
-            type=semver,pattern=v{{major}},value=${{ steps.tag.outputs.tag }}
+            type=semver,pattern=v{{major}}.{{minor}},value=${{ steps.tag.outputs.tag }},enable=${{ steps.tag.outputs.latest == 'true' }}
+            type=semver,pattern=v{{major}},value=${{ steps.tag.outputs.tag }},enable=${{ steps.tag.outputs.latest == 'true' }}
             type=raw,value=latest,enable=${{ steps.tag.outputs.latest == 'true' }}
 
       - name: Build and push to Docker Hub and GHCR (linux/amd64, linux/arm64)

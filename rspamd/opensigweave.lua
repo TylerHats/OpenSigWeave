@@ -753,7 +753,7 @@ local function remove_case_insensitive_spans(str, patterns)
                 break
             end
             out = out:sub(1, s - 1) .. out:sub(e + 1)
-            lower_out = ascii_lower(out)
+            lower_out = lower_out:sub(1, s - 1) .. lower_out:sub(e + 1)
         end
     end
     return out

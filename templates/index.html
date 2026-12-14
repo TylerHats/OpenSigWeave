@@ -273,10 +273,10 @@
                                 </div>
                             </div>
                             <ul class="list-disc pl-5 space-y-1">
-                                <template x-for="err in (personalLintReport ? personalLintReport.errors : [])" :key="err.message">
+                                <template x-for="(err, idx) in (personalLintReport ? personalLintReport.errors : [])" :key="'err-' + idx + ':' + err.message">
                                     <li x-text="err.message"></li>
                                 </template>
-                                <template x-for="warn in (personalLintReport ? personalLintReport.warnings : [])" :key="warn.message">
+                                <template x-for="(warn, idx) in (personalLintReport ? personalLintReport.warnings : [])" :key="'warn-' + idx + ':' + warn.message">
                                     <li x-text="warn.message"></li>
                                 </template>
                             </ul>
@@ -1053,6 +1053,61 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Reverse Proxy & Deployment Diagnostics -->
+                <div class="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                            <h3 class="text-base font-semibold text-white">Reverse Proxy &amp; Deployment Diagnostics</h3>
+                            <p class="text-xs text-gray-400">Read-only snapshot of detected proxy headers, external URLs, and OIDC callback configuration.</p>
+                        </div>
+                        <span class="px-2.5 py-1 rounded text-xs font-medium" :class="reverseProxyHasWarnings ? 'bg-amber-950/60 text-amber-200 border border-amber-700/70' : 'bg-emerald-900/60 text-emerald-200 border border-emerald-700/60'" x-text="reverseProxyBadgeText"></span>
+                    </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 min-w-0">
+                            <div class="text-gray-400 uppercase font-semibold">APP_BASE_URL</div>
+                            <div class="font-mono text-gray-200 mt-1 truncate" x-text="reverseProxy.app_base_url || '(not set — using request Host)'"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 min-w-0">
+                            <div class="text-gray-400 uppercase font-semibold">FORWARDED_ALLOW_IPS</div>
+                            <div class="font-mono text-gray-200 mt-1 truncate" x-text="reverseProxyForwardedIpsText"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 min-w-0">
+                            <div class="text-gray-400 uppercase font-semibold">SESSION_HTTPS_ONLY</div>
+                            <div class="font-mono text-gray-200 mt-1 truncate" x-text="reverseProxySessionHttpsText"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 min-w-0">
+                            <div class="text-gray-400 uppercase font-semibold">Detected Origin</div>
+                            <div class="font-mono text-gray-200 mt-1 truncate" x-text="reverseProxyDetectedOrigin"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 min-w-0">
+                            <div class="text-gray-400 uppercase font-semibold">Resolved Client IP</div>
+                            <div class="font-mono text-gray-200 mt-1 truncate" x-text="reverseProxy.client_ip || 'unknown'"></div>
+                        </div>
+                        <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 min-w-0">
+                            <div class="text-gray-400 uppercase font-semibold">Proxy Headers Trusted</div>
+                            <div class="font-mono mt-1 truncate" :class="reverseProxy.proxy_headers_trusted ? 'text-emerald-300' : 'text-amber-300'" x-text="reverseProxyTrustedText"></div>
+                        </div>
+                    </div>
+
+                    <div class="bg-gray-900 border border-gray-700 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3">
+                        <div class="min-w-0 flex-1">
+                            <div class="text-xs text-gray-400 uppercase font-semibold">Effective OIDC Redirect URI</div>
+                            <div class="font-mono text-xs text-blue-300 mt-1 truncate" x-text="reverseProxy.oidc_redirect_uri || ''"></div>
+                        </div>
+                        <button type="button" @click="copyOidcRedirectUri()" :disabled="!reverseProxy.oidc_redirect_uri" class="bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-white px-3 py-1.5 rounded text-xs shrink-0 transition">Copy Redirect URI</button>
+                    </div>
+
+                    <div x-show="reverseProxyHasWarnings" style="display: none;" class="bg-amber-950/50 border border-amber-700/60 rounded-lg p-3.5 text-xs text-amber-200 space-y-1.5">
+                        <div class="font-semibold">Configuration Warnings</div>
+                        <div class="space-y-1">
+                            <template x-for="(warn, idx) in reverseProxyWarnings" :key="'rp-warn-' + idx + ':' + warn">
+                                <div x-text="'• ' + warn"></div>
+                            </template>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <!-- Backups & Recovery Sub-panel (Global Admin Only) -->
@@ -1529,10 +1584,10 @@
                                 </div>
                             </div>
                             <ul class="list-disc pl-5 space-y-1">
-                                <template x-for="err in (domainLintReport ? domainLintReport.errors : [])" :key="err.message">
+                                <template x-for="(err, idx) in (domainLintReport ? domainLintReport.errors : [])" :key="'err-' + idx + ':' + err.message">
                                     <li x-text="err.message"></li>
                                 </template>
-                                <template x-for="warn in (domainLintReport ? domainLintReport.warnings : [])" :key="warn.message">
+                                <template x-for="(warn, idx) in (domainLintReport ? domainLintReport.warnings : [])" :key="'warn-' + idx + ':' + warn.message">
                                     <li x-text="warn.message"></li>
                                 </template>
                             </ul>
@@ -1665,10 +1720,10 @@
                                     </div>
                                 </div>
                                 <ul class="list-disc pl-5 space-y-1">
-                                    <template x-for="err in (overrideLintReport ? overrideLintReport.errors : [])" :key="err.message">
+                                    <template x-for="(err, idx) in (overrideLintReport ? overrideLintReport.errors : [])" :key="'err-' + idx + ':' + err.message">
                                         <li x-text="err.message"></li>
                                     </template>
-                                    <template x-for="warn in (overrideLintReport ? overrideLintReport.warnings : [])" :key="warn.message">
+                                    <template x-for="(warn, idx) in (overrideLintReport ? overrideLintReport.warnings : [])" :key="'warn-' + idx + ':' + warn.message">
                                         <li x-text="warn.message"></li>
                                     </template>
                                 </ul>
