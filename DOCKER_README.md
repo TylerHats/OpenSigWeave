@@ -8,8 +8,9 @@ This repository hosts the official multi-architecture Docker image (`linux/amd64
 
 ## Available Tags
 
-* `tylerhats/opensigweave:latest` — Latest stable release (`v3.4.0`)
+* `tylerhats/opensigweave:latest` — Latest stable release (`v3.4.1`)
 * `tylerhats/opensigweave:v3.4` / `:v3` — Rolling tags that follow the latest v3.4.x / v3.x release
+* `tylerhats/opensigweave:v3.4.1` — Pinned v3.4.1 release
 * `tylerhats/opensigweave:v3.4.0` — Pinned v3.4.0 release
 * `tylerhats/opensigweave:v3.3.3` — Pinned v3.3.3 release
 * `tylerhats/opensigweave:v3.3.2` — Pinned v3.3.2 release
@@ -128,6 +129,10 @@ docker run -d \
 
 ---
 
+## Highlights in v3.4.1
+
+* **Python 3.15 Runtime & Dependency Updates:** Upgraded the Docker image (`python:3.15-slim`, patching Debian `shadow-utils` `CVE-2026-150246`), CI, and documentation to Python 3.15, updated `fastapi`, `uvicorn`, `starlette`, `authlib`, and `idna`, and migrated Dependabot auto-merge to a zero-checkout `workflow_run` trigger. No schema, configuration, or Rspamd Lua changes.
+
 ## Highlights in v3.4.0
 
 * **Reverse-Proxy & OOBE Diagnostics:** Added a read-only **Reverse Proxy & Deployment Diagnostics** card under **Admin → Branding & Settings** (`APP_BASE_URL`, `FORWARDED_ALLOW_IPS` source/value, `SESSION_HTTPS_ONLY`, proxy-header trust checks, copyable OIDC Redirect URI, and actionable warnings), clearer unconfigured-OIDC / HTTP-over-HTTPS error pages, and startup configuration warnings.
@@ -153,4 +158,4 @@ OpenSigWeave includes a companion Rspamd Lua plugin (`rspamd/opensigweave.lua`) 
 For full setup guides (Nginx reverse proxy, Authentik configuration, Mailcow Rspamd Lua setup, conditional template syntax, and upgrading from v2.x/v3.x), visit the GitHub repository:
 
 * [GitHub Repository & Full Documentation](https://github.com/TylerHats/OpenSigWeave)
-* [Release v3.4.0 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.4.0)
+* [Release v3.4.1 Notes](https://github.com/TylerHats/OpenSigWeave/releases/tag/v3.4.1)
