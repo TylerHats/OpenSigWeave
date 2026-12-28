@@ -10,7 +10,7 @@
     <a href="https://github.com/TylerHats/OpenSigWeave/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/OpenSigWeave/ci.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
     <a href="https://hub.docker.com/r/tylerhats/opensigweave"><img src="https://img.shields.io/docker/pulls/tylerhats/opensigweave?style=flat-square&labelColor=11161F&label=Docker%20pulls&color=2563EB&logo=docker" alt="Docker Hub pulls" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/OpenSigWeave?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
-    <img src="https://img.shields.io/badge/Backend-Python%203.13%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.13 FastAPI" />
+    <img src="https://img.shields.io/badge/Backend-Python%203.15%20%7C%20FastAPI-6366F1?style=flat-square&labelColor=11161F&logo=fastapi" alt="Python 3.15 FastAPI" />
   </p>
 </div>
 

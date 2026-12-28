@@ -1,19 +1,20 @@
-# Auto-merges low-risk Dependabot pull requests once the required status
-# checks on `main` (see the repository ruleset) have passed.
+# Auto-merges low-risk Dependabot pull requests once the CI workflow completes
+# successfully on the PR.
 #
 #   - patch and minor updates, and grouped updates that contain no major bump
+#   - excludes GitHub Actions workflow edits (GITHUB_TOKEN cannot merge workflow
+#     changes) and Dockerfile base-image updates (reviewed manually)
 #
-# Major updates are never auto-merged; the workflow leaves a comment so they
-# can be reviewed by hand. Docker base-image and GitHub Actions workflow bumps
-# are also left for manual review (GITHUB_TOKEN cannot merge `.github/workflows` changes).
-#
-# Uses `pull_request_target` with zero checkout of PR code so Dependabot PRs run
-# with a token capable of calling `gh pr merge --auto`, restricted strictly to
+# Uses `workflow_run` (not `pull_request_target`, which GitHub blocks by default
+# on public repositories) with zero checkout of PR code, restricted strictly to
 # PRs opened by `dependabot[bot]` from branches inside this repository.
 name: Dependabot auto-merge
 
 on:
-  pull_request_target:
+  workflow_run:
+    workflows: ["CI"]
+    types:
+      - completed
 
 # No default token permissions; the job below asks only for what it needs.
 permissions: {}
@@ -23,52 +24,91 @@ jobs:
     name: Enable auto-merge for safe updates
     runs-on: ubuntu-latest
     permissions:
-      contents: write # enable auto-merge (squash) on the PR
-      pull-requests: write # comment on PRs that need a manual review
+      contents: write
+      pull-requests: write
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.actor == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Decide whether this update is safe to auto-merge
-        id: decide
+      - name: Evaluate Dependabot PR and merge if safe
         env:
-          DEPS: ${{ steps.metadata.outputs.updated-dependencies-json }}
-          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
-        run: |
-          set -euo pipefail
-          merge=false
-          reason="This update includes a major (or unclassified) version bump."
-          if [ "${ECOSYSTEM}" = "github-actions" ]; then
-            reason="GitHub Actions workflow updates require manual merge (GITHUB_TOKEN cannot modify workflow files)."
-          elif [ "${ECOSYSTEM}" = "docker" ]; then
-            reason="Docker base-image updates are reviewed by hand, because the image build is not a required check."
-          elif [ "$(echo "${DEPS}" | jq 'length > 0 and all(.[]; .updateType == "version-update:semver-patch" or .updateType == "version-update:semver-minor")')" = "true" ]; then
-            merge=true
-            reason="Patch/minor update with no major bumps."
-          fi
-          echo "merge=${merge}" >> "$GITHUB_OUTPUT"
-          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
-          echo "${reason}"
-
-      - name: Enable auto-merge (squash)
-        if: steps.decide.outputs.merge == 'true'
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh pr merge --auto --squash "$PR_URL"
-
-      - name: Flag for manual review
-        if: steps.decide.outputs.merge != 'true' && github.event.action == 'opened'
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REASON: ${{ steps.decide.outputs.reason }}
+          REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
         run: |
-          gh pr comment "$PR_URL" --body "Not auto-merged: ${REASON} Please review this one manually."
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          repo = os.environ["REPO"]
+          head_branch = os.environ["HEAD_BRANCH"]
+          head_sha = os.environ["HEAD_SHA"]
+          pr_num = os.environ.get("EVENT_PR_NUMBER", "").strip()
+
+          def gh_json(args):
+              p = subprocess.run(["gh"] + args, capture_output=True, text=True, check=True)
+              return json.loads(p.stdout)
+
+          if not pr_num:
+              prs = gh_json(["api", f"repos/{repo}/pulls?state=open&head={repo.split('/')[0]}:{head_branch}"])
+              if not prs:
+                  print(f"No open PR found for branch {head_branch}; exiting.")
+                  sys.exit(0)
+              pr_num = str(prs[0]["number"])
+
+          pr = gh_json(["api", f"repos/{repo}/pulls/{pr_num}"])
+          if pr.get("state") != "open":
+              print(f"PR #{pr_num} is not open; exiting.")
+              sys.exit(0)
+          if (pr.get("user") or {}).get("login") != "dependabot[bot]":
+              print(f"PR #{pr_num} author is not dependabot[bot]; exiting.")
+              sys.exit(0)
+          if ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo:
+              print(f"PR #{pr_num} head repo does not match {repo}; exiting.")
+              sys.exit(0)
+          if (pr.get("head") or {}).get("sha") != head_sha:
+              print(f"PR #{pr_num} head SHA changed since CI ran; skipping.")
+              sys.exit(0)
+
+          files = gh_json(["api", f"repos/{repo}/pulls/{pr_num}/files", "--paginate"])
+          filenames = [f["filename"] for f in files]
+
+          merge = False
+          reason = "This update includes a major (or unclassified) version bump."
+
+          if any(f.startswith(".github/workflows/") for f in filenames):
+              reason = "GitHub Actions workflow updates require manual merge (GITHUB_TOKEN cannot modify workflow files)."
+          elif any(re.search(r"(^|/)Dockerfile(\.|$)", f) for f in filenames):
+              reason = "Docker base-image updates are reviewed by hand."
+          else:
+              commits = gh_json(["api", f"repos/{repo}/pulls/{pr_num}/commits", "--paginate"])
+              update_types = []
+              for c in commits:
+                  msg = (c.get("commit") or {}).get("message", "")
+                  for m in re.finditer(r"^\s*update-type:\s*(\S+)\s*$", msg, re.MULTILINE):
+                      update_types.append(m.group(1))
+              allowed = {"version-update:semver-patch", "version-update:semver-minor"}
+              if update_types and all(t in allowed for t in update_types):
+                  merge = True
+                  reason = "Patch/minor update with no major bumps."
+
+          print(f"PR #{pr_num}: merge={merge} | {reason}")
+          if merge:
+              r = subprocess.run(["gh", "pr", "merge", pr_num, "--repo", repo, "--squash"], capture_output=True, text=True)
+              if r.returncode != 0:
+                  print("Direct merge not yet ready; enabling native auto-merge:", r.stderr.strip())
+                  subprocess.run(["gh", "pr", "merge", pr_num, "--repo", repo, "--auto", "--squash"], check=True)
+              else:
+                  print(r.stdout.strip())
+          else:
+              comments = gh_json(["api", f"repos/{repo}/issues/{pr_num}/comments", "--paginate"])
+              already = any("Not auto-merged:" in (c.get("body") or "") for c in comments)
+              if not already:
+                  subprocess.run(
+                      ["gh", "pr", "comment", pr_num, "--repo", repo, "--body", f"Not auto-merged: {reason} Please review this one manually."],
+                      check=True,
+                  )
+          PY
