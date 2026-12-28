@@ -2999,7 +2999,7 @@
 
     function updatesPanel() {
         return {
-            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.4.0"}`, capabilities: {}, execution: {} },
+            status: { deploy_mode: bootstrap.deployMode || "bare_metal", current_version: `v${bootstrap.appVersion || "3.4.1"}`, capabilities: {}, execution: {} },
             selectedChannel: "stable",
             checking: false,
             applying: false,
