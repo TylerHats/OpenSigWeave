@@ -11,6 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     OSW_BUILD_COMMIT=${BUILD_COMMIT}
 
 WORKDIR /app
+LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 
 # Pick up Debian security fixes published after the base image was built (OpenSSL, glibc, etc.).
 RUN apt-get update \

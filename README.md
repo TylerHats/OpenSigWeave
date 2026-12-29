@@ -388,7 +388,9 @@ If your environment calls for those expanded capabilities, definitely check out 
 
 ---
 
-Released under the **GNU GPL v3.0** license — see [LICENSE](LICENSE).
+Copyright (C) 2026 Tyler Hatfield.
+
+Released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 
